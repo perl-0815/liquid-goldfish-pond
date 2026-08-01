@@ -29,12 +29,17 @@ interface FishState {
   pace: number
   targetPace: number
   nextPaceChange: number
+  turnOffset: number
+  targetTurnOffset: number
+  nextTurnChange: number
   active: boolean
   age: number
   lifetime: number
   leaving: boolean
   exitHeading: number
   swimTime: number
+  vanishing: boolean
+  vanishProgress: number
 }
 
 // クリック時の白い光粒を固定長プールで再利用し、長時間のメモリ増加を防ぐ。
@@ -191,6 +196,7 @@ onMounted(async () => {
     uScene: { value: underwaterTarget.texture },
     uTime: { value: 0 },
     uAspect: { value: 1 },
+    uResolution: { value: new THREE.Vector2(1, 1) },
     uMotion: { value: motionAmount },
     uRipples: { value: rippleValues }
   }
@@ -285,9 +291,11 @@ onMounted(async () => {
   // 黒い個体を約2割だけ混ぜ、希少さと5点の特別感を残す。
   const createFish = (index: number): FishState => {
     const kind: 0 | 1 = index === 3 || index === 9 || index === 14 ? 1 : 0
-    const size = (kind ? 0.052 : 0.044) + seededRandom() * 0.006
+    // 小さな幼魚から少し育った個体まで、同じ群れの中にも体格差を持たせる。
+    const size = (kind ? 0.038 : 0.034) + seededRandom() * (kind ? 0.021 : 0.018)
     const phase = seededRandom() * Math.PI * 2
     const seed = seededRandom()
+    const heading = seededRandom() * Math.PI * 2
     const effectiveSize = size * fishViewportScale
     const material = new THREE.ShaderMaterial({
       vertexShader: passVertexShader,
@@ -298,7 +306,9 @@ onMounted(async () => {
         uKind: { value: kind },
         uHit: { value: 0 },
         uSeed: { value: seed },
-        uSwim: { value: 1 }
+        uSwim: { value: 1 },
+        uHeading: { value: heading },
+        uVanish: { value: 0 }
       },
       transparent: true,
       depthTest: false,
@@ -306,7 +316,6 @@ onMounted(async () => {
     })
     const mesh = new THREE.Mesh(fishGeometry, material)
     const position = new THREE.Vector2()
-    const heading = seededRandom() * Math.PI * 2
     mesh.position.set(position.x, position.y, 0.08 + index * 0.003)
     mesh.rotation.z = heading
     mesh.scale.set(effectiveSize * 3, effectiveSize * 1.55, 1)
@@ -331,12 +340,17 @@ onMounted(async () => {
       pace: 0.7 + seededRandom() * 0.5,
       targetPace: 0.7 + seededRandom() * 0.5,
       nextPaceChange: 1 + seededRandom() * 3,
+      turnOffset: 0,
+      targetTurnOffset: 0,
+      nextTurnChange: 1.5 + seededRandom() * 4,
       active: false,
       age: 0,
       lifetime: 42 + seededRandom() * 46,
       leaving: false,
       exitHeading: heading,
-      swimTime: phase
+      swimTime: phase,
+      vanishing: false,
+      vanishProgress: 0
     }
   }
 
@@ -384,6 +398,7 @@ onMounted(async () => {
     backgroundUniforms.uAspect.value = aspect
     backgroundUniforms.uResolution.value.set(width * pixelRatio, height * pixelRatio)
     waterUniforms.uAspect.value = aspect
+    waterUniforms.uResolution.value.set(width, height)
     lensUniforms.uAspect.value = aspect
     const radiusInPixels = Math.min(118, Math.max(70, Math.min(width, height) * 0.14))
     lensUniforms.uLensRadius.value = radiusInPixels / height
@@ -491,13 +506,20 @@ onMounted(async () => {
     fish.exitHeading = fish.heading
     fish.dart = 0
     fish.hitEnergy = 0
-    fish.pace = 0.68 + seededRandom() * 0.48
+    fish.pace = 0.54 + seededRandom() * 0.62
     fish.targetPace = fish.pace
-    fish.nextPaceChange = 1.2 + seededRandom() * 3.8
+    fish.nextPaceChange = 0.8 + seededRandom() * 3.6
+    fish.turnOffset = 0
+    fish.targetTurnOffset = (seededRandom() - 0.5) * 0.16
+    fish.nextTurnChange = 1.4 + seededRandom() * 4.2
     fish.nextRipple = 0.7 + seededRandom() * 2.1
     fish.swimTime = fish.phase
+    fish.vanishing = false
+    fish.vanishProgress = 0
     fish.mesh.position.set(fish.position.x, fish.position.y, fish.mesh.position.z)
     fish.material.uniforms.uHit!.value = 0
+    fish.material.uniforms.uHeading!.value = fish.heading
+    fish.material.uniforms.uVanish!.value = 0
   }
 
   // 初期密度は控えめにし、数秒後から画面外スポーンが見える余白を残す。
@@ -595,6 +617,38 @@ onMounted(async () => {
     const maxY = Math.max(0.25, 0.5 - effectiveSize * 1.6)
     fish.age += dt * (0.5 + motionAmount * 0.5)
 
+    if (fish.vanishing) {
+      // 粒子と同じ流れに少し乗せながら、魚本体を白い砂粒のようにほどいて消す。
+      fish.vanishProgress = Math.min(1, fish.vanishProgress + dt / 0.62)
+      const dissolveEase = THREE.MathUtils.smoothstep(fish.vanishProgress, 0, 1)
+      fish.swimTime += dt * (0.95 + fish.pace * 0.32)
+      fish.position.x += (Math.cos(fish.heading) * 0.009 + 0.006) * dt
+      fish.position.y += (Math.sin(fish.heading) * 0.006 + 0.004) * dt
+      fish.mesh.position.set(fish.position.x, fish.position.y, fish.mesh.position.z)
+      fish.mesh.rotation.z = fish.heading + Math.sin(elapsed * 8 + fish.phase) * dissolveEase * 0.045
+      fish.mesh.scale.set(
+        effectiveSize * 3 * (1 - dissolveEase * 0.12),
+        effectiveSize * 1.55 * (1 + dissolveEase * 0.08),
+        1
+      )
+      fish.material.uniforms.uTime!.value = fish.swimTime
+      fish.material.uniforms.uSwim!.value = fish.pace
+      fish.material.uniforms.uHeading!.value = fish.heading
+      fish.material.uniforms.uVanish!.value = dissolveEase
+      fish.hitEnergy *= Math.exp(-4.5 * dt)
+      fish.material.uniforms.uHit!.value = fish.hitEnergy
+
+      if (fish.vanishProgress >= 1) {
+        fish.active = false
+        fish.mesh.visible = false
+        fish.vanishing = false
+        fish.material.uniforms.uVanish!.value = 0
+        // 消えた直後は補充待ちを短くし、画面外から次の個体が現れる流れを見せる。
+        nextFishSpawn = Math.min(nextFishSpawn, 0.72 + seededRandom() * 0.58)
+      }
+      return
+    }
+
     if (!fish.leaving && fish.age > fish.lifetime) {
       fish.leaving = true
       fish.exitHeading = fish.heading + (seededRandom() - 0.5) * 0.38
@@ -616,6 +670,7 @@ onMounted(async () => {
           neighborIndex === fishIndex
           || fishSnapshotActive[neighborIndex] === 0
           || neighbor.leaving
+          || neighbor.vanishing
         ) continue
         const dx = fishSnapshotX[neighborIndex]! - fishSnapshotX[fishIndex]!
         const dy = fishSnapshotY[neighborIndex]! - fishSnapshotY[fishIndex]!
@@ -648,7 +703,21 @@ onMounted(async () => {
         + separationY * 0.82
     }
 
-    const naturalTurn = Math.sin(elapsed * (0.21 + fish.seed * 0.16) + fish.phase) * 0.13
+    fish.nextTurnChange -= dt
+    if (fish.nextTurnChange <= 0 && !fish.leaving) {
+      // 実際の魚らしく、直進の合間に視線を変える短い旋回を個体ごとに挟む。
+      const turnChance = seededRandom()
+      fish.targetTurnOffset = turnChance > 0.78
+        ? (seededRandom() - 0.5) * 0.72
+        : (seededRandom() - 0.5) * 0.30
+      fish.nextTurnChange = 1.7 + seededRandom() * 5.2
+    }
+    fish.turnOffset += (fish.targetTurnOffset - fish.turnOffset)
+      * (1 - Math.exp(-0.72 * dt))
+    fish.targetTurnOffset *= Math.exp(-0.16 * dt)
+
+    const naturalTurn = Math.sin(elapsed * (0.16 + fish.seed * 0.14) + fish.phase) * 0.085
+      + fish.turnOffset
     let targetHeading = Math.atan2(desiredY, desiredX) + naturalTurn
     const edgePressure = Math.max(
       Math.abs(fish.position.x) / maxX,
@@ -667,21 +736,33 @@ onMounted(async () => {
 
     fish.nextPaceChange -= dt
     if (fish.nextPaceChange <= 0 && !fish.leaving) {
-      const burstChance = seededRandom()
-      fish.targetPace = burstChance > 0.82
-        ? 1.42 + seededRandom() * 0.48
-        : 0.55 + seededRandom() * 0.82
-      fish.nextPaceChange = 1.4 + seededRandom() * 4.6
+      // 休む・巡航する・一気に尾を振る、という三段階の緩急を不規則に選ぶ。
+      const paceMood = seededRandom()
+      if (paceMood < 0.24) {
+        fish.targetPace = 0.16 + seededRandom() * 0.30
+        fish.nextPaceChange = 0.9 + seededRandom() * 1.8
+      } else if (paceMood > 0.84) {
+        fish.targetPace = 1.52 + seededRandom() * 0.58
+        fish.nextPaceChange = 0.42 + seededRandom() * 0.72
+      } else {
+        fish.targetPace = 0.58 + seededRandom() * 0.68
+        fish.nextPaceChange = 1.5 + seededRandom() * 4.1
+      }
     }
-    fish.pace += (fish.targetPace - fish.pace) * (1 - Math.exp(-1.45 * dt))
+    const paceResponse = fish.targetPace > fish.pace ? 1.85 : 1.05
+    fish.pace += (fish.targetPace - fish.pace) * (1 - Math.exp(-paceResponse * dt))
     fish.swimTime += dt * (0.58 + fish.pace * 0.72) * (0.42 + motionAmount * 0.58)
 
     fish.dart *= Math.exp(-dt * 2.35)
     const swimCadence = 0.76 + Math.sin(elapsed * (1.25 + fish.seed * 0.48) + fish.phase) * 0.24
     const swimSpeed = (fish.speed * fish.pace * swimCadence + fish.dart)
       * (0.32 + motionAmount * 0.68)
-    fish.position.x += Math.cos(fish.heading) * swimSpeed * dt
-    fish.position.y += Math.sin(fish.heading) * swimSpeed * dt
+    const forwardX = Math.cos(fish.heading)
+    const forwardY = Math.sin(fish.heading)
+    const sideDrift = Math.sin(fish.swimTime * 1.35 + fish.phase * 0.7)
+      * swimSpeed * 0.085
+    fish.position.x += (forwardX * swimSpeed - forwardY * sideDrift) * dt
+    fish.position.y += (forwardY * swimSpeed + forwardX * sideDrift) * dt
 
     if (
       fish.leaving
@@ -707,6 +788,8 @@ onMounted(async () => {
     fish.material.uniforms.uTime!.value = fish.swimTime
     fish.material.uniforms.uHit!.value = fish.hitEnergy
     fish.material.uniforms.uSwim!.value = fish.pace
+    fish.material.uniforms.uHeading!.value = fish.heading
+    fish.material.uniforms.uVanish!.value = 0
 
     fish.nextRipple -= dt * (0.45 + motionAmount * 0.55)
     if (fish.nextRipple <= 0) {
@@ -714,8 +797,8 @@ onMounted(async () => {
         fish.position.x - Math.cos(fish.heading) * effectiveSize * 1.02,
         fish.position.y - Math.sin(fish.heading) * effectiveSize * 1.02
       )
-      createRipple(rippleWorldPosition, 0.06 + swimSpeed * 1.5, elapsed)
-      fish.nextRipple = 2.25 + fish.seed * 1.55 + seededRandom() * 1.05
+      createRipple(rippleWorldPosition, 0.105 + swimSpeed * 2.15, elapsed)
+      fish.nextRipple = 1.65 + fish.seed * 1.35 + seededRandom() * 0.95
     }
   }
 
@@ -735,7 +818,7 @@ onMounted(async () => {
     let closestDistance = Number.POSITIVE_INFINITY
 
     for (const fish of fishes) {
-      if (!fish.active || !fish.mesh.visible) continue
+      if (!fish.active || !fish.mesh.visible || fish.vanishing) continue
       const effectiveSize = fish.size * fishViewportScale
       // 見た目は小さくしても、指で押しやすい最小ヒット領域は維持する。
       const hitSize = Math.max(effectiveSize * 1.2, 18 / height)
@@ -771,15 +854,19 @@ onMounted(async () => {
   }
 
   const collectFish = (fish: FishState, elapsed: number) => {
-    if (!fish.active) return
+    // 消滅中の個体は再度得点できないようにし、1クリックを1回だけ確定する。
+    if (!fish.active || fish.vanishing) return
     score.value += fish.value
     pulseScore()
     spawnParticleBurst(fish)
     fish.hitEnergy = 1
-    fish.dart = Math.max(fish.dart, fish.kind ? 0.078 : 0.062)
-    fish.targetPace = Math.max(fish.targetPace, fish.kind ? 1.72 : 1.52)
-    fish.heading += (seededRandom() - 0.5) * 0.72
-    createRipple(fish.position, fish.kind ? 0.82 : 0.58, elapsed)
+    fish.material.uniforms.uHit!.value = 1
+    fish.vanishing = true
+    fish.vanishProgress = 0
+    fish.leaving = false
+    fish.targetPace = Math.max(fish.targetPace, fish.kind ? 1.46 : 1.28)
+    fish.heading += (seededRandom() - 0.5) * 0.32
+    createRipple(fish.position, fish.kind ? 1.04 : 0.76, elapsed)
   }
 
   const onPointerMove = (event: PointerEvent) => {
@@ -963,7 +1050,8 @@ onMounted(async () => {
       fishSnapshotX[index] = fish.position.x
       fishSnapshotY[index] = fish.position.y
       fishSnapshotHeading[index] = fish.heading
-      fishSnapshotActive[index] = Number(fish.active)
+      // 消滅中の個体は群れから外し、周囲が空いた場所へ自然に広がれるようにする。
+      fishSnapshotActive[index] = Number(fish.active && !fish.vanishing)
     }
     for (let index = 0; index < fishes.length; index++) {
       updateFish(fishes[index]!, index, dt, elapsed)

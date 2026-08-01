@@ -60,16 +60,26 @@ export const sandFragmentShader = /* glsl */ `
     vec3 color = mix(deepSand, warmSand, broadSand * 0.76 + dune * 0.16);
     color = mix(color, coolSand, smoothstep(0.57, 0.94, fineSand) * 0.24);
 
-    float causticA = sin(p.x * 27.0 + sin(p.y * 18.0 + slowTime * 1.9) * 2.1);
-    float causticB = sin(p.y * 24.0 - sin(p.x * 15.0 - slowTime * 1.4) * 2.4);
-    float causticC = sin((p.x + p.y) * 19.0 + slowTime * 1.1);
+    // 水流ノイズで光の筋を局所的に歪め、規則的な網目に見えないようにする。
+    vec2 waveWarp = vec2(
+      valueNoise(p * 3.1 + vec2(slowTime * 0.42, 7.3)),
+      valueNoise(p * 3.5 + vec2(13.7, -slowTime * 0.36))
+    ) - 0.5;
+    vec2 waveP = p + waveWarp * 0.095;
+    float causticA = sin(waveP.x * 27.0 + sin(waveP.y * 18.0 + slowTime * 1.9) * 2.1);
+    float causticB = sin(waveP.y * 24.0 - sin(waveP.x * 15.0 - slowTime * 1.4) * 2.4);
+    float causticC = sin((waveP.x + waveP.y) * 19.0 + slowTime * 1.1);
     float caustics = 1.0 - abs((causticA + causticB + causticC * 0.45) / 2.45);
-    caustics = pow(clamp(caustics, 0.0, 1.0), 7.0);
-    color += vec3(1.0, 0.955, 0.765) * caustics * 0.074;
+    caustics = pow(clamp(caustics, 0.0, 1.0), 8.2);
+    float wavePatch = valueNoise(p * 1.45 + vec2(slowTime * 0.18, -slowTime * 0.11));
+    wavePatch = smoothstep(0.22, 0.78, wavePatch);
+    float waveVariation = mix(0.16, 1.0, wavePatch) * mix(0.68, 1.0, broadSand);
+    // 光網を控えめにし、濃淡の塊がゆっくり通り過ぎる実際の波間へ寄せる。
+    color += vec3(1.0, 0.955, 0.765) * caustics * waveVariation * 0.058;
 
     float sunSweep = sin((p.x * 0.8 - p.y) * 5.0 + slowTime * 0.7) * 0.5 + 0.5;
     sunSweep = smoothstep(0.72, 1.0, sunSweep) * (0.35 + broadSand * 0.65);
-    color += vec3(1.0, 0.940, 0.765) * sunSweep * 0.025;
+    color += vec3(1.0, 0.940, 0.765) * sunSweep * 0.023;
 
     // 画素固定の微細粒と、まばらな暗い砂粒を重ねてザラつきを出す。
     float grain = hash21(floor(gl_FragCoord.xy * 0.82) + floor(uResolution * 0.37)) - 0.5;
@@ -97,10 +107,27 @@ export const fishFragmentShader = /* glsl */ `
   uniform float uHit;
   uniform float uSeed;
   uniform float uSwim;
+  uniform float uHeading;
+  uniform float uVanish;
 
   float ellipseMask(vec2 p, vec2 center, vec2 radius, float softness) {
     float d = length((p - center) / radius);
     return 1.0 - smoothstep(1.0 - softness, 1.0 + softness, d);
+  }
+
+  float fishHash(vec2 p) {
+    return fract(sin(dot(p, vec2(127.1, 311.7)) + uSeed * 19.7) * 43758.5453);
+  }
+
+  float fishNoise(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    return mix(
+      mix(fishHash(i), fishHash(i + vec2(1.0, 0.0)), f.x),
+      mix(fishHash(i + vec2(0.0, 1.0)), fishHash(i + vec2(1.0)), f.x),
+      f.y
+    );
   }
 
   void main() {
@@ -123,6 +150,15 @@ export const fishFragmentShader = /* glsl */ `
     vec2 bodyP = vec2((p.x - 0.08) / 1.03, p.y / 0.425);
     float bodyDistance = length(bodyP);
     float body = 1.0 - smoothstep(0.94, 1.025, bodyDistance);
+
+    // 魚の回転を打ち消せる座標を作り、照明だけは画面左上に固定する。
+    float headingCos = cos(uHeading);
+    float headingSin = sin(uHeading);
+    mat2 headingRotation = mat2(
+      headingCos, headingSin,
+      -headingSin, headingCos
+    );
+    vec2 worldBodyP = headingRotation * vec2(bodyP.x * 0.57, bodyP.y * 0.28);
 
     float upperFin = ellipseMask(
       p,
@@ -148,7 +184,7 @@ export const fishFragmentShader = /* glsl */ `
     vec3 blackBright = vec3(0.105, 0.078, 0.057);
     vec3 blackGold = vec3(0.40, 0.245, 0.095);
 
-    float sideLight = clamp(0.55 - bodyP.y * 0.46 + bodyP.x * 0.10, 0.0, 1.0);
+    float sideLight = clamp(0.54 + worldBodyP.y * 0.72 - worldBodyP.x * 0.14, 0.0, 1.0);
     vec3 redBody = mix(redDeep, redBright, sideLight);
     redBody = mix(redBody, redGold, pow(max(0.0, 1.0 - bodyDistance), 2.5) * 0.42);
     vec3 blackBody = mix(blackDeep, blackBright, sideLight * 0.85);
@@ -158,17 +194,21 @@ export const fishFragmentShader = /* glsl */ `
     float scalePattern = sin((p.x + p.y * 0.48) * 26.0 + uSeed * 8.0)
       * sin(p.y * 38.0 - p.x * 3.0);
     scalePattern = scalePattern * 0.5 + 0.5;
-    bodyColor += (scalePattern - 0.5) * body * mix(0.050, 0.027, uKind);
+    bodyColor += (scalePattern - 0.5) * body * mix(0.028, 0.016, uKind);
 
     float bodyRim = body * smoothstep(0.72, 0.96, bodyDistance);
     bodyColor += mix(vec3(0.20, 0.045, 0.01), vec3(0.34, 0.23, 0.13), uKind)
       * bodyRim * 0.30;
 
-    float specular = exp(
-      -pow((p.x - 0.17) / 0.64, 2.0)
-      -pow((p.y - 0.17) / 0.095, 2.0)
-    );
-    bodyColor += vec3(1.0, 0.91, 0.70) * specular * mix(0.29, 0.36, uKind);
+    // 楕円を貼らず、胴体の曲面法線から光源を向く輪郭だけに濡れた反射を作る。
+    vec2 bodyNormalSeed = vec2(bodyP.x / 1.03, bodyP.y / 0.425);
+    vec2 bodyNormalLocal = bodyNormalSeed / max(length(bodyNormalSeed), 0.0001);
+    vec2 bodyNormalWorld = headingRotation * bodyNormalLocal;
+    vec2 screenLightDirection = normalize(vec2(-0.58, 0.82));
+    float bodyLightFacing = pow(max(dot(bodyNormalWorld, screenLightDirection), 0.0), 1.7);
+    float contourBand = body * smoothstep(0.58, 0.94, bodyDistance);
+    float specular = contourBand * bodyLightFacing;
+    bodyColor += vec3(1.0, 0.94, 0.80) * specular * mix(0.19, 0.28, uKind);
 
     float finRay = 0.5 + 0.5 * sin(tailP.y / max(tailWidth, 0.05) * 17.0 + tailZone * 4.0);
     vec3 redFin = mix(redDeep, redGold, 0.28 + finRay * 0.16);
@@ -186,8 +226,35 @@ export const fishFragmentShader = /* glsl */ `
     alpha = max(alpha, body);
 
     float fishMask = max(body, max(tail, fins));
+    // ヒレと尾にもごく細い反射を足し、魚全体のシルエットへ光をつなげる。
+    float silhouetteEdge = smoothstep(0.06, 0.42, fishMask)
+      * (1.0 - smoothstep(0.64, 0.97, fishMask));
+    vec2 silhouetteSeed = vec2(p.x * 0.43, p.y);
+    vec2 silhouetteDirection = headingRotation
+      * silhouetteSeed / max(length(silhouetteSeed), 0.0001);
+    float silhouetteFacing = pow(
+      max(dot(silhouetteDirection, screenLightDirection), 0.0),
+      2.0
+    );
+    color += vec3(1.0, 0.93, 0.77) * silhouetteEdge * silhouetteFacing * 0.095;
     color = mix(color, vec3(1.0, 0.78, 0.39), uHit * fishMask * 0.38);
-    alpha = clamp(alpha, 0.0, 1.0);
+
+    // クリック後は細かな斑点から順に白くほどけ、粒子へ溶け込むように消える。
+    float dissolveNoise = fishNoise(p * 7.4 + vec2(uSeed * 5.0, uTime * 0.035));
+    dissolveNoise = mix(dissolveNoise, fishNoise(p * 15.0 - uSeed * 3.0), 0.28);
+    float dissolveThreshold = uVanish * 1.24 - 0.16;
+    float dissolveVisibility = smoothstep(
+      dissolveThreshold,
+      dissolveThreshold + 0.115,
+      dissolveNoise
+    );
+    float dissolveEdge = (1.0 - smoothstep(
+      0.018,
+      0.095,
+      abs(dissolveNoise - dissolveThreshold)
+    )) * step(0.002, uVanish);
+    color = mix(color, vec3(1.0, 0.985, 0.925), dissolveEdge * fishMask * 0.86);
+    alpha = clamp(alpha * dissolveVisibility, 0.0, 1.0);
 
     if (alpha < 0.004) discard;
     gl_FragColor = vec4(color, alpha);
@@ -233,16 +300,22 @@ export const waterFragmentShader = /* glsl */ `
   uniform sampler2D uScene;
   uniform float uTime;
   uniform float uAspect;
+  uniform vec2 uResolution;
   uniform float uMotion;
   uniform vec4 uRipples[RIPPLE_COUNT];
 
   void main() {
     vec2 p = (vUv - 0.5) * vec2(uAspect, 1.0);
-    // ごく弱い基礎水流。波紋がない場所にも静かな揺らぎだけを残す。
-    vec2 normalField = vec2(
+    // 二つの流れを交差させ、湖底と金魚の両方を常にごく薄く屈折させる。
+    vec2 currentA = vec2(
       sin(p.y * 15.0 + uTime * 0.36),
       cos(p.x * 13.0 - uTime * 0.29)
-    ) * 0.065 * uMotion;
+    );
+    vec2 currentB = vec2(
+      cos((p.x + p.y) * 8.5 - uTime * 0.21),
+      sin((p.x - p.y) * 10.5 + uTime * 0.25)
+    );
+    vec2 normalField = (currentA * 0.115 + currentB * 0.062) * uMotion;
     float ringLight = 0.0;
     float ringShade = 0.0;
 
@@ -262,20 +335,27 @@ export const waterFragmentShader = /* glsl */ `
         float phase = behindFront * 104.0;
         float wave = sin(phase) * envelope * ripple.w;
         vec2 radialDirection = delta / distanceToRipple;
-        normalField += radialDirection * wave * 1.42;
-        ringLight += pow(max(0.0, cos(phase)), 12.0) * envelope * ripple.w;
+        normalField += radialDirection * wave * 1.68;
+        // 左上の光源を向く波の斜面だけを明るくし、均一なネオン輪を避ける。
+        float lightFacing = 0.30 + 0.70 * max(
+          dot(radialDirection, normalize(vec2(-0.58, 0.82))),
+          0.0
+        );
+        ringLight += pow(max(0.0, cos(phase)), 12.0)
+          * envelope * ripple.w * lightFacing;
         ringShade += wave;
       }
     }
 
     // 波の曲率を小さな液体レンズとして扱い、RGBを僅かに異なる位置から読む。
     float normalLength = length(normalField);
-    normalField *= min(1.0, 1.55 / max(normalLength, 0.001));
+    normalField *= min(1.0, 1.72 / max(normalLength, 0.001));
     ringShade = clamp(ringShade, -1.6, 1.6);
-    vec2 refractOffset = normalField * vec2(0.0051 / uAspect, 0.0051);
+    // CSSピクセル基準にして、スマートフォンと大画面で歪みの強さを揃える。
+    vec2 refractOffset = normalField * vec2(2.5) / max(uResolution, vec2(1.0));
     vec2 sampleUv = clamp(vUv + refractOffset, vec2(0.002), vec2(0.998));
-    vec2 redUv = clamp(vUv + refractOffset * 1.10, vec2(0.002), vec2(0.998));
-    vec2 blueUv = clamp(vUv + refractOffset * 0.91, vec2(0.002), vec2(0.998));
+    vec2 redUv = clamp(vUv + refractOffset * 1.14, vec2(0.002), vec2(0.998));
+    vec2 blueUv = clamp(vUv + refractOffset * 0.88, vec2(0.002), vec2(0.998));
     vec3 sceneColor;
     sceneColor.r = texture2D(uScene, redUv).r;
     sceneColor.g = texture2D(uScene, sampleUv).g;
@@ -284,10 +364,10 @@ export const waterFragmentShader = /* glsl */ `
     float movingLight = sin((p.x - p.y) * 18.0 + uTime * 0.23) * 0.5 + 0.5;
     movingLight *= sin((p.x + p.y * 0.7) * 11.0 - uTime * 0.17) * 0.5 + 0.5;
     sceneColor = mix(sceneColor, vec3(0.77, 0.89, 0.82), 0.023);
-    sceneColor += vec3(0.95, 1.0, 0.91) * movingLight * 0.014;
-    sceneColor += vec3(0.96, 0.94, 0.79) * min(ringLight, 1.3) * 0.12;
-    sceneColor += vec3(0.86, 0.85, 0.70) * max(ringShade, 0.0) * 0.064;
-    sceneColor -= vec3(0.30, 0.22, 0.13) * max(-ringShade, 0.0) * 0.046;
+    sceneColor += vec3(0.95, 1.0, 0.91) * movingLight * 0.022;
+    sceneColor += vec3(0.96, 0.94, 0.79) * min(ringLight, 1.3) * 0.105;
+    sceneColor += vec3(0.86, 0.85, 0.70) * max(ringShade, 0.0) * 0.070;
+    sceneColor -= vec3(0.30, 0.22, 0.13) * max(-ringShade, 0.0) * 0.054;
 
     gl_FragColor = vec4(sceneColor, 1.0);
   }
