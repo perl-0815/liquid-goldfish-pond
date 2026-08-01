@@ -198,6 +198,13 @@ onMounted(async () => {
     uAspect: { value: 1 },
     uResolution: { value: new THREE.Vector2(1, 1) },
     uMotion: { value: motionAmount },
+    // 湖底へ投影するレンズの屈折影は、水面パス内で波と一緒に歪ませる。
+    uLensCenter: { value: new THREE.Vector2(0.5, 0.5) },
+    uLensVelocity: { value: new THREE.Vector2() },
+    uLensRadius: { value: 0.14 },
+    uLensScale: { value: 1 },
+    uLensPress: { value: 0 },
+    uLensWobble: { value: wobbleEnergy },
     uRipples: { value: rippleValues }
   }
   const waterMaterial = new THREE.ShaderMaterial({
@@ -402,6 +409,7 @@ onMounted(async () => {
     lensUniforms.uAspect.value = aspect
     const radiusInPixels = Math.min(118, Math.max(70, Math.min(width, height) * 0.14))
     lensUniforms.uLensRadius.value = radiusInPixels / height
+    waterUniforms.uLensRadius.value = radiusInPixels / height
 
     for (const fish of fishes) {
       if (!fish.active || fish.leaving) continue
@@ -466,6 +474,15 @@ onMounted(async () => {
       strength
     )
     rippleCursor = (candidateIndex + 1) % rippleValues.length
+  }
+
+  // 入力位置を湖面上のThree座標へ戻し、魚がいない場所にも波を立てる。
+  const createRippleAtUv = (uv: THREE.Vector2, strength: number, elapsed: number) => {
+    rippleWorldPosition.set(
+      (uv.x - 0.5) * aspect,
+      uv.y - 0.5
+    )
+    createRipple(rippleWorldPosition, strength, elapsed)
   }
 
   const shortestAngle = (from: number, to: number) => {
@@ -921,6 +938,7 @@ onMounted(async () => {
       const hitPosition = event.pointerType === 'mouse' ? lensPosition : lensTarget
       const fish = pendingFish ?? findFishAtUv(hitPosition)
       if (fish) collectFish(fish, elapsed)
+      else createRippleAtUv(hitPosition, 0.68, elapsed)
     }
     pendingFish = null
     activePointerId = null
@@ -965,6 +983,7 @@ onMounted(async () => {
       pressLens(elapsed)
       const fish = findFishAtUv(lensPosition)
       if (fish) collectFish(fish, elapsed)
+      else createRippleAtUv(lensPosition, 0.68, elapsed)
       if (keyboardReleaseTimer) clearTimeout(keyboardReleaseTimer)
       keyboardReleaseTimer = setTimeout(releaseLens, 120)
     } else handled = false
@@ -1074,6 +1093,11 @@ onMounted(async () => {
     backgroundUniforms.uTime.value = elapsed * motionAmount
     waterUniforms.uTime.value = elapsed
     waterUniforms.uMotion.value = motionAmount
+    waterUniforms.uLensCenter.value.copy(lensPosition)
+    waterUniforms.uLensVelocity.value.copy(lensVelocity)
+    waterUniforms.uLensScale.value = lensScale
+    waterUniforms.uLensPress.value = pressMix
+    waterUniforms.uLensWobble.value = wobbleEnergy
     lensUniforms.uTime.value = elapsed
     lensUniforms.uLensScale.value = lensScale
     lensUniforms.uPress.value = pressMix

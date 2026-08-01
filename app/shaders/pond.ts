@@ -75,7 +75,7 @@ export const sandFragmentShader = /* glsl */ `
     wavePatch = smoothstep(0.22, 0.78, wavePatch);
     float waveVariation = mix(0.16, 1.0, wavePatch) * mix(0.68, 1.0, broadSand);
     // 光網を控えめにし、濃淡の塊がゆっくり通り過ぎる実際の波間へ寄せる。
-    color += vec3(1.0, 0.955, 0.765) * caustics * waveVariation * 0.058;
+    color += vec3(1.0, 0.955, 0.765) * caustics * waveVariation * 0.044;
 
     float sunSweep = sin((p.x * 0.8 - p.y) * 5.0 + slowTime * 0.7) * 0.5 + 0.5;
     sunSweep = smoothstep(0.72, 1.0, sunSweep) * (0.35 + broadSand * 0.65);
@@ -174,8 +174,29 @@ export const fishFragmentShader = /* glsl */ `
     );
     float fins = max(upperFin, lowerFin) * (1.0 - body * 0.35);
 
-    vec2 shadowP = vec2((p.x + 0.03) / 1.25, (p.y + 0.105) / 0.51);
-    float shadow = (1.0 - smoothstep(0.74, 1.18, length(shadowP))) * 0.20;
+    // 魚の向きとは無関係に右下へ落ちる湖底の影を作り、水面パスで後から揺らす。
+    mat2 inverseHeadingRotation = mat2(
+      headingCos, -headingSin,
+      headingSin, headingCos
+    );
+    vec2 floorShadowOffsetLocal = inverseHeadingRotation * vec2(0.20, -0.285);
+    vec2 shadowP = vec2(
+      (p.x - 0.08 - floorShadowOffsetLocal.x) / 1.14,
+      (p.y - floorShadowOffsetLocal.y) / 0.47
+    );
+    float bodyShadow = 1.0 - smoothstep(0.76, 1.16, length(shadowP));
+    vec2 shadowTailP = tailP - floorShadowOffsetLocal;
+    float shadowTailZone = clamp((-shadowTailP.x - 0.52) / 0.96, 0.0, 1.0);
+    float shadowTailWidth = mix(0.075, 0.48, pow(shadowTailZone, 0.64));
+    float shadowTailBounds = smoothstep(-1.49, -1.35, shadowTailP.x)
+      * (1.0 - smoothstep(-0.68, -0.52, shadowTailP.x));
+    float tailShadow = shadowTailBounds
+      * (1.0 - smoothstep(
+        shadowTailWidth - 0.035,
+        shadowTailWidth + 0.055,
+        abs(shadowTailP.y)
+      ));
+    float shadow = max(bodyShadow, tailShadow * 0.72) * 0.18;
 
     vec3 redDeep = vec3(0.51, 0.035, 0.012);
     vec3 redBright = vec3(1.0, 0.285, 0.025);
@@ -216,7 +237,7 @@ export const fishFragmentShader = /* glsl */ `
     vec3 finColor = mix(redFin, blackFin, uKind);
 
     // 顔の記号は描かず、色・鱗・ヒレだけの抽象的な金魚にする。
-    vec3 color = vec3(0.30, 0.245, 0.18);
+    vec3 color = vec3(0.12, 0.085, 0.050);
     float alpha = shadow;
     color = mix(color, finColor, fins * 0.84);
     alpha = max(alpha, fins * 0.76);
@@ -302,6 +323,12 @@ export const waterFragmentShader = /* glsl */ `
   uniform float uAspect;
   uniform vec2 uResolution;
   uniform float uMotion;
+  uniform vec2 uLensCenter;
+  uniform vec2 uLensVelocity;
+  uniform float uLensRadius;
+  uniform float uLensScale;
+  uniform float uLensPress;
+  uniform float uLensWobble;
   uniform vec4 uRipples[RIPPLE_COUNT];
 
   void main() {
@@ -316,8 +343,12 @@ export const waterFragmentShader = /* glsl */ `
       sin((p.x - p.y) * 10.5 + uTime * 0.25)
     );
     vec2 normalField = (currentA * 0.115 + currentB * 0.062) * uMotion;
-    float ringLight = 0.0;
-    float ringShade = 0.0;
+    // 金魚のハイライトと同じ、正規化済みの左上光源を水面にも共有する。
+    vec2 screenLightDirection = vec2(-0.577, 0.816);
+    vec2 rippleSlope = vec2(0.0);
+    float rippleHeight = 0.0;
+    float rippleSupport = 0.0;
+    float rippleHeightEnergy = 0.0;
 
     for (int i = 0; i < RIPPLE_COUNT; i++) {
       vec4 ripple = uRipples[i];
@@ -333,26 +364,50 @@ export const waterFragmentShader = /* glsl */ `
         float ageEnvelope = exp(-age * 0.48);
         float envelope = arrived * trailingEnvelope * ageEnvelope;
         float phase = behindFront * 104.0;
-        float wave = sin(phase) * envelope * ripple.w;
+        float amplitude = envelope * ripple.w;
+        float waveHeight = sin(phase) * amplitude;
+        float waveSlope = cos(phase) * amplitude;
         vec2 radialDirection = delta / distanceToRipple;
-        normalField += radialDirection * wave * 1.68;
-        // 左上の光源を向く波の斜面だけを明るくし、均一なネオン輪を避ける。
-        float lightFacing = 0.30 + 0.70 * max(
-          dot(radialDirection, normalize(vec2(-0.58, 0.82))),
-          0.0
-        );
-        ringLight += pow(max(0.0, cos(phase)), 12.0)
-          * envelope * ripple.w * lightFacing;
-        ringShade += wave;
+        // 高さと傾きを線形合成し、光も屈折も「重なった後」の一枚の波面から求める。
+        rippleHeight += waveHeight;
+        rippleSlope += radialDirection * waveSlope;
+        rippleSupport += amplitude;
+        rippleHeightEnergy += waveHeight * waveHeight;
       }
     }
 
+    normalField += rippleSlope * 1.68;
+    float waveCoherence = clamp(
+      abs(rippleHeight) / max(rippleSupport, 0.001),
+      0.0,
+      1.0
+    );
+    // 同位相でだけ正になる交差エネルギーを、白飛びしない柔らかな増幅光にする。
+    float constructiveInterference = max(
+      rippleHeight * rippleHeight - rippleHeightEnergy,
+      0.0
+    );
+    constructiveInterference *= smoothstep(0.20, 0.90, rippleSupport);
+    constructiveInterference /= 1.0 + constructiveInterference * 0.82;
+
+    // 合成後の傾きだけを照明するので、逆位相の波では明るい縁も自然に消える。
+    float directionalRippleSlope = dot(rippleSlope, screenLightDirection);
+    float ringLight = pow(max(directionalRippleSlope, 0.0), 1.28)
+      * mix(0.30, 1.0, waveCoherence);
+    float ringShadow = pow(max(-directionalRippleSlope, 0.0), 1.18)
+      * mix(0.24, 0.88, waveCoherence);
+    ringLight /= 1.0 + ringLight * 0.48;
+    ringShadow /= 1.0 + ringShadow * 0.54;
+    float ringShade = rippleHeight / (1.0 + abs(rippleHeight) * 0.44);
+
     // 波の曲率を小さな液体レンズとして扱い、RGBを僅かに異なる位置から読む。
     float normalLength = length(normalField);
-    normalField *= min(1.0, 1.72 / max(normalLength, 0.001));
-    ringShade = clamp(ringShade, -1.6, 1.6);
+    // ハードな上限ではなく漸近圧縮にし、重なった波の強弱を潰さず暴走だけを防ぐ。
+    normalField *= inversesqrt(
+      1.0 + normalLength * normalLength / (2.05 * 2.05)
+    );
     // CSSピクセル基準にして、スマートフォンと大画面で歪みの強さを揃える。
-    vec2 refractOffset = normalField * vec2(2.5) / max(uResolution, vec2(1.0));
+    vec2 refractOffset = normalField * vec2(2.7) / max(uResolution, vec2(1.0));
     vec2 sampleUv = clamp(vUv + refractOffset, vec2(0.002), vec2(0.998));
     vec2 redUv = clamp(vUv + refractOffset * 1.14, vec2(0.002), vec2(0.998));
     vec2 blueUv = clamp(vUv + refractOffset * 0.88, vec2(0.002), vec2(0.998));
@@ -363,11 +418,75 @@ export const waterFragmentShader = /* glsl */ `
 
     float movingLight = sin((p.x - p.y) * 18.0 + uTime * 0.23) * 0.5 + 0.5;
     movingLight *= sin((p.x + p.y * 0.7) * 11.0 - uTime * 0.17) * 0.5 + 0.5;
+    // 水面の傾きから明暗を作るため、湖底だけでなく金魚の色にも同じ光が映り込む。
+    float lightSlope = dot(normalField, screenLightDirection);
+    float surfaceHighlight = smoothstep(0.16, 1.28, lightSlope);
+    float surfaceShadow = smoothstep(0.14, 1.18, -lightSlope);
+    vec3 surfaceNormal = normalize(vec3(-normalField * 0.46, 1.0));
+    vec3 lightDirection3d = normalize(vec3(screenLightDirection, 1.16));
+    float waterGlint = pow(max(dot(
+      reflect(-lightDirection3d, surfaceNormal),
+      vec3(0.0, 0.0, 1.0)
+    ), 0.0), 32.0);
+    waterGlint *= mix(0.30, 1.0, waveCoherence);
     sceneColor = mix(sceneColor, vec3(0.77, 0.89, 0.82), 0.023);
     sceneColor += vec3(0.95, 1.0, 0.91) * movingLight * 0.022;
-    sceneColor += vec3(0.96, 0.94, 0.79) * min(ringLight, 1.3) * 0.105;
-    sceneColor += vec3(0.86, 0.85, 0.70) * max(ringShade, 0.0) * 0.070;
-    sceneColor -= vec3(0.30, 0.22, 0.13) * max(-ringShade, 0.0) * 0.054;
+    sceneColor += vec3(1.0, 0.96, 0.80) * surfaceHighlight * 0.034;
+    sceneColor *= 1.0 - surfaceShadow * 0.040;
+    sceneColor += vec3(1.0, 0.97, 0.83) * waterGlint * 0.105;
+    sceneColor += vec3(0.98, 0.95, 0.78) * ringLight * 0.096;
+    sceneColor *= 1.0 - ringShadow * 0.052;
+    sceneColor += vec3(0.88, 0.86, 0.69) * max(ringShade, 0.0) * 0.040;
+    sceneColor -= vec3(0.31, 0.23, 0.14) * max(-ringShade, 0.0) * 0.034;
+    sceneColor += vec3(1.0, 0.955, 0.76) * constructiveInterference * 0.066;
+
+    // レンズが湖底へ落とす影と集光リングを、強めに屈折したUVで波と一緒に揺らす。
+    float lensFloorRadius = max(0.001, uLensRadius * uLensScale);
+    vec2 awayFromLight = -screenLightDirection;
+    vec2 projectedLensCenter = uLensCenter
+      + vec2(awayFromLight.x / max(uAspect, 0.001), awayFromLight.y)
+        * lensFloorRadius * 0.26;
+    vec2 projectedUv = clamp(
+      vUv + refractOffset * 1.48,
+      vec2(0.002),
+      vec2(0.998)
+    );
+    vec2 lensFloorP = (projectedUv - projectedLensCenter) * vec2(uAspect, 1.0);
+
+    // 見えているレンズと同じ速度軸・押下量で影を潰し、もちもちした輪郭を一致させる。
+    vec2 lensFloorVelocity = uLensVelocity * vec2(uAspect, 1.0);
+    float lensVelocityLength = length(lensFloorVelocity);
+    vec2 lensAxis = lensVelocityLength > 0.0001
+      ? normalize(lensFloorVelocity)
+      : vec2(1.0, 0.0);
+    vec2 lensCrossAxis = vec2(-lensAxis.y, lensAxis.x);
+    float lensStretch = min(lensVelocityLength * 0.62, 0.18)
+      + uLensPress * 0.095;
+    float lensAlong = dot(lensFloorP, lensAxis);
+    float lensAcross = dot(lensFloorP, lensCrossAxis);
+    vec2 shapedLensFloor = lensAxis * (lensAlong / (1.0 + lensStretch))
+      + lensCrossAxis * (lensAcross / (1.0 - lensStretch * 0.48));
+    float lensFloorAngle = atan(shapedLensFloor.y, shapedLensFloor.x);
+    float lensFloorEdge = 1.0
+      + sin(lensFloorAngle * 3.0 + uTime * 0.72) * 0.008
+      + uLensWobble * (
+        sin(lensFloorAngle * 3.0 + uTime * 1.85) * 0.032
+        + sin(lensFloorAngle * 5.0 - uTime * 1.28) * 0.016
+      );
+    float lensFloorLength = length(shapedLensFloor);
+    float lensFloorDistance = lensFloorLength
+      / max(0.001, lensFloorRadius * lensFloorEdge);
+    // 集光する側はレンズの変形軸ではなく画面座標で求め、光源方向を固定する。
+    vec2 lensFloorDirection = lensFloorP / max(length(lensFloorP), 0.0001);
+    float lensFloorShadow = 1.0 - smoothstep(0.58, 1.20, lensFloorDistance);
+    float lensCaustic = exp(-pow((lensFloorDistance - 1.02) * 10.0, 2.0));
+    float lensLightFacing = 0.28 + 0.72 * max(
+      dot(lensFloorDirection, screenLightDirection),
+      0.0
+    );
+    sceneColor *= 1.0 - lensFloorShadow * 0.088;
+    sceneColor += vec3(1.0, 0.965, 0.82)
+      * lensCaustic * (0.032 + lensLightFacing * 0.062);
 
     gl_FragColor = vec4(sceneColor, 1.0);
   }
@@ -432,8 +551,9 @@ export const lensFragmentShader = /* glsl */ `
     vec2 shadowP = p - shadowOffset;
     float shadowField = length(shadowP) / max(0.001, uLensRadius * uLensScale);
     float outerShadow = (1.0 - smoothstep(0.98, 1.22, shadowField)) * (1.0 - lensMask);
-    baseColor *= 1.0 - outerShadow * 0.19;
-    baseColor += vec3(0.18, 0.125, 0.075) * outerShadow * 0.018;
+    // 主な影は水面パスで屈折させるため、ここでは接地感だけを薄く残す。
+    baseColor *= 1.0 - outerShadow * 0.085;
+    baseColor += vec3(0.18, 0.125, 0.075) * outerShadow * 0.008;
 
     float radial = clamp(distanceField, 0.0, 1.0);
     float radialSquared = radial * radial;
