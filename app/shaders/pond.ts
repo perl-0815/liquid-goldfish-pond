@@ -159,7 +159,6 @@ export const fishFragmentShader = /* glsl */ `
       headingCos, headingSin,
       -headingSin, headingCos
     );
-    vec2 worldBodyP = headingRotation * vec2(bodyP.x * 0.57, bodyP.y * 0.28);
 
     float upperFin = ellipseMask(
       p,
@@ -200,66 +199,26 @@ export const fishFragmentShader = /* glsl */ `
     float shadow = max(bodyShadow, tailShadow * 0.72) * 0.18;
 
     vec3 redDeep = vec3(0.51, 0.035, 0.012);
-    vec3 redBright = vec3(1.0, 0.285, 0.025);
     vec3 redGold = vec3(1.0, 0.585, 0.105);
     vec3 blackDeep = vec3(0.006, 0.005, 0.005);
-    vec3 blackBright = vec3(0.105, 0.078, 0.057);
     vec3 blackGold = vec3(0.40, 0.245, 0.095);
-
-    float sideLight = clamp(0.54 + worldBodyP.y * 0.72 - worldBodyP.x * 0.14, 0.0, 1.0);
-    vec3 redBody = mix(redDeep, redBright, sideLight);
-    redBody = mix(redBody, redGold, pow(max(0.0, 1.0 - bodyDistance), 2.5) * 0.42);
-    vec3 blackBody = mix(blackDeep, blackBright, sideLight * 0.85);
-    blackBody = mix(blackBody, blackGold, pow(max(0.0, 1.0 - bodyDistance), 4.0) * 0.12);
-    vec3 bodyColor = mix(redBody, blackBody, uKind);
-
-    float scalePattern = sin((p.x + p.y * 0.48) * 26.0 + uSeed * 8.0)
-      * sin(p.y * 38.0 - p.x * 3.0);
-    scalePattern = scalePattern * 0.5 + 0.5;
-    bodyColor += (scalePattern - 0.5) * body * mix(0.028, 0.016, uKind);
-
-    float bodyRim = body * smoothstep(0.72, 0.96, bodyDistance);
-    bodyColor += mix(vec3(0.20, 0.045, 0.01), vec3(0.34, 0.23, 0.13), uKind)
-      * bodyRim * 0.30;
-
-    // 楕円を貼らず、胴体の曲面法線から光源を向く輪郭だけに濡れた反射を作る。
-    vec2 bodyNormalSeed = vec2(bodyP.x / 1.03, bodyP.y / 0.425);
-    vec2 bodyNormalLocal = bodyNormalSeed / max(length(bodyNormalSeed), 0.0001);
-    vec2 bodyNormalWorld = headingRotation * bodyNormalLocal;
     vec2 screenLightDirection = normalize(vec2(-0.58, 0.82));
-    float rawBodyLightFacing = max(dot(bodyNormalWorld, screenLightDirection), 0.0);
-    float bodyLightFacing = pow(rawBodyLightFacing, 1.7);
-    float contourBand = body * smoothstep(0.58, 0.94, bodyDistance);
-    float specular = contourBand * bodyLightFacing;
-    bodyColor += vec3(1.0, 0.94, 0.80) * specular * mix(0.19, 0.28, uKind);
-
-    // 鱗の一部だけに鋭い反射芯を置き、後段ブルームで小さな煌めきとして拾わせる。
-    float scaleSparkle = pow(scalePattern, 9.0)
-      * contourBand
-      * pow(rawBodyLightFacing, 4.2);
-    scaleSparkle *= 0.82
-      + sin(uTime * 1.75 + uSeed * 18.0) * 0.18;
-    bodyColor += vec3(1.0, 0.955, 0.82)
-      * scaleSparkle
-      * mix(0.14, 0.22, uKind);
 
     float finRay = 0.5 + 0.5 * sin(tailP.y / max(tailWidth, 0.05) * 17.0 + tailZone * 4.0);
     vec3 redFin = mix(redDeep, redGold, 0.28 + finRay * 0.16);
     vec3 blackFin = mix(blackDeep, blackGold, 0.18 + finRay * 0.10);
     vec3 finColor = mix(redFin, blackFin, uKind);
 
-    // 顔の記号は描かず、色・鱗・ヒレだけの抽象的な金魚にする。
+    // 胴体は3Dメッシュへ任せ、ここでは透ける尾・ヒレと湖底影だけを描く。
     vec3 color = vec3(0.12, 0.085, 0.050);
     float alpha = shadow;
     color = mix(color, finColor, fins * 0.84);
     alpha = max(alpha, fins * 0.76);
     color = mix(color, finColor, tail * 0.93);
     alpha = max(alpha, tail * 0.90);
-    color = mix(color, bodyColor, body);
-    alpha = max(alpha, body);
 
-    float fishMask = max(body, max(tail, fins));
-    // ヒレと尾にもごく細い反射を足し、魚全体のシルエットへ光をつなげる。
+    float fishMask = max(tail, fins);
+    // ヒレと尾にもごく細い反射を足し、3D胴体から光を途切れさせない。
     float silhouetteEdge = smoothstep(0.06, 0.42, fishMask)
       * (1.0 - smoothstep(0.64, 0.97, fishMask));
     vec2 silhouetteSeed = vec2(p.x * 0.43, p.y);
@@ -291,6 +250,145 @@ export const fishFragmentShader = /* glsl */ `
 
     if (alpha < 0.004) discard;
     gl_FragColor = vec4(color, alpha);
+  }
+`
+
+export const fishBodyVertexShader = /* glsl */ `
+  varying vec3 vObjectPosition;
+  varying vec3 vViewNormal;
+
+  void main() {
+    vObjectPosition = position;
+    // normalMatrixに非均一スケールの逆転置が含まれ、楕円体の正しい曲面法線になる。
+    vViewNormal = normalize(normalMatrix * normal);
+    gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+  }
+`
+
+export const fishBodyFragmentShader = /* glsl */ `
+  varying vec3 vObjectPosition;
+  varying vec3 vViewNormal;
+
+  uniform float uTime;
+  uniform float uPhase;
+  uniform float uKind;
+  uniform float uHit;
+  uniform float uSeed;
+  uniform float uVanish;
+
+  float bodyHash(vec2 p) {
+    return fract(sin(dot(p, vec2(127.1, 311.7)) + uSeed * 19.7) * 43758.5453);
+  }
+
+  float bodyNoise(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    return mix(
+      mix(bodyHash(i), bodyHash(i + vec2(1.0, 0.0)), f.x),
+      mix(bodyHash(i + vec2(0.0, 1.0)), bodyHash(i + vec2(1.0)), f.x),
+      f.y
+    );
+  }
+
+  void main() {
+    vec3 normalDirection = normalize(vViewNormal);
+    vec3 viewDirection = vec3(0.0, 0.0, 1.0);
+    vec3 lightDirection = normalize(vec3(-0.577, 0.816, 0.72));
+    vec3 halfDirection = normalize(lightDirection + viewDirection);
+    float facingView = max(dot(normalDirection, viewDirection), 0.0);
+    // わずかな回り込みを持つ拡散光にし、水中の柔らかな陰影を保つ。
+    float diffuse = clamp(
+      (dot(normalDirection, lightDirection) + 0.22) / 1.22,
+      0.0,
+      1.0
+    );
+
+    // 実際の楕円体法線から明暗を作り、中央の膨らみと縁の落ち込みを表現する。
+    float volumeLight = clamp(0.16 + diffuse * 0.88 + facingView * 0.08, 0.0, 1.0);
+    vec3 redShadow = vec3(0.38, 0.015, 0.004);
+    vec3 redLight = vec3(0.98, 0.205, 0.018);
+    vec3 redGold = vec3(1.0, 0.50, 0.070);
+    vec3 blackShadow = vec3(0.004, 0.003, 0.003);
+    vec3 blackLight = vec3(0.115, 0.082, 0.052);
+    vec3 blackGold = vec3(0.42, 0.255, 0.095);
+    vec3 redBody = mix(redShadow, redLight, volumeLight);
+    vec3 blackBody = mix(blackShadow, blackLight, volumeLight * 0.86);
+    redBody += redGold * pow(diffuse, 3.0) * 0.13;
+    blackBody += blackGold * pow(diffuse, 3.4) * 0.065;
+    vec3 bodyColor = mix(redBody, blackBody, uKind);
+    bodyColor *= 0.82 + facingView * 0.18;
+
+    // 局所座標の交差波から鱗の凹凸を作り、光を向いた鱗だけを瞬かせる。
+    float scalePattern = sin(
+      (vObjectPosition.x + vObjectPosition.y * 0.48) * 27.0 + uSeed * 8.0
+    ) * sin(
+      vObjectPosition.y * 39.0
+      - vObjectPosition.x * 4.0
+      + vObjectPosition.z * 8.0
+    );
+    scalePattern = scalePattern * 0.5 + 0.5;
+    bodyColor += (scalePattern - 0.5) * mix(0.030, 0.017, uKind);
+
+    float halfLight = max(dot(normalDirection, halfDirection), 0.0);
+    // 鱗ごとの粗さを少し変え、均一なプラスチック光沢に見えないようにする。
+    float scaleRoughness = mix(72.0, 48.0, scalePattern);
+    float wetSpecular = pow(halfLight, scaleRoughness);
+    float softSheen = pow(halfLight, 13.0);
+    float scaleSparkle = pow(scalePattern, 10.0)
+      * pow(max(dot(normalDirection, halfDirection), 0.0), 26.0);
+    scaleSparkle *= 0.80
+      + sin(uTime * 1.85 + uPhase + uSeed * 17.0) * 0.20;
+    bodyColor += vec3(1.0, 0.955, 0.82) * (
+      wetSpecular * mix(0.34, 0.48, uKind)
+      + softSheen * 0.045
+      + scaleSparkle * mix(0.15, 0.23, uKind)
+    );
+
+    // 光と反対側の薄い縁へ透過光を足し、濡れた皮膚の厚みを感じさせる。
+    vec2 lightDirection2d = normalize(lightDirection.xy);
+    float transmission = pow(
+      max(dot(-normalDirection.xy, lightDirection2d), 0.0),
+      2.2
+    ) * pow(1.0 - facingView, 1.35);
+    bodyColor += mix(
+      vec3(0.58, 0.055, 0.010),
+      vec3(0.23, 0.125, 0.048),
+      uKind
+    ) * transmission * 0.22;
+    bodyColor = mix(bodyColor, vec3(1.0, 0.78, 0.39), uHit * 0.32);
+
+    // 2Dの尾・ヒレと同じノイズ閾値で、3D胴体も粒子へほどけるように消す。
+    vec2 dissolveCoordinates = mix(
+      vObjectPosition.xy,
+      vObjectPosition.xz,
+      abs(vObjectPosition.y)
+    );
+    float dissolveNoise = bodyNoise(
+      dissolveCoordinates * 9.0 + vec2(uSeed * 5.0, uTime * 0.035)
+    );
+    dissolveNoise = mix(
+      dissolveNoise,
+      bodyNoise(vObjectPosition.yz * 17.0 - uSeed * 3.0),
+      0.28
+    );
+    float dissolveThreshold = uVanish * 1.24 - 0.16;
+    float dissolveVisibility = smoothstep(
+      dissolveThreshold,
+      dissolveThreshold + 0.115,
+      dissolveNoise
+    );
+    float dissolveEdge = (1.0 - smoothstep(
+      0.018,
+      0.095,
+      abs(dissolveNoise - dissolveThreshold)
+    )) * step(0.002, uVanish);
+    bodyColor = mix(bodyColor, vec3(1.0, 0.985, 0.925), dissolveEdge * 0.88);
+
+    // 通常時は胴体の光学マスクを欠かさず、消滅時だけ柔らかく透過させる。
+    float alpha = dissolveVisibility;
+    if (alpha < 0.004) discard;
+    gl_FragColor = vec4(bodyColor, alpha);
   }
 `
 
@@ -362,6 +460,24 @@ export const bloomFragmentShader = /* glsl */ `
     color += readBloom(vUv + uDirection * 3.230769) * 0.070270;
     color += readBloom(vUv - uDirection * 3.230769) * 0.070270;
     gl_FragColor = vec4(color, 1.0);
+  }
+`
+
+export const finalCompositeFragmentShader = /* glsl */ `
+  varying vec2 vUv;
+
+  uniform sampler2D uScene;
+  uniform sampler2D uBloom;
+  uniform float uBloomStrength;
+
+  void main() {
+    // レンズを含む完成像へ同じブルームを合成し、最後に一度だけ色変換する。
+    vec3 linearColor = texture2D(uScene, vUv).rgb;
+    linearColor += texture2D(uBloom, vUv).rgb * uBloomStrength;
+
+    gl_FragColor = vec4(linearColor, 1.0);
+    #include <tonemapping_fragment>
+    #include <colorspace_fragment>
   }
 `
 
@@ -618,7 +734,6 @@ export const lensFragmentShader = /* glsl */ `
   varying vec2 vUv;
 
   uniform sampler2D uScene;
-  uniform sampler2D uBloom;
   uniform float uTime;
   uniform float uAspect;
   uniform vec2 uLensCenter;
@@ -635,16 +750,12 @@ export const lensFragmentShader = /* glsl */ `
   }
 
   void main() {
-    // トーンマッピング前に低解像度ブルームを足し、明部の階調を自然に圧縮する。
-    vec3 baseBloom = texture2D(uBloom, vUv).rgb;
-    vec3 baseColor = texture2D(uScene, vUv).rgb + baseBloom * 0.62;
+    vec3 baseColor = texture2D(uScene, vUv).rgb;
     vec2 p = (vUv - uLensCenter) * vec2(uAspect, 1.0);
     float coarseRadius = max(0.001, uLensRadius * uLensScale);
     // レンズから十分離れた画素は早期終了して、多重サンプリングを避ける。
     if (length(p) > coarseRadius * 1.55) {
       gl_FragColor = vec4(baseColor, 1.0);
-      #include <tonemapping_fragment>
-      #include <colorspace_fragment>
       return;
     }
 
@@ -685,11 +796,36 @@ export const lensFragmentShader = /* glsl */ `
     float cap = sqrt(max(0.0, 1.0 - radialSquared));
     float magnification = mix(0.70, 0.965, radialSquared);
 
+    // モチモチ変形後の球冠から法線を求め、反射と屈折を同じ曲面へ結びつける。
+    vec2 capCoordinates = shaped / radius;
+    vec2 capGradient = axis * (
+      dot(capCoordinates, axis) / (1.0 + stretch)
+    ) + crossAxis * (
+      dot(capCoordinates, crossAxis) / (1.0 - stretch * 0.48)
+    );
+    vec3 surfaceNormal = normalize(vec3(
+      capGradient * (0.52 / max(cap, 0.08)),
+      1.0
+    ));
+    vec3 viewDirection = vec3(0.0, 0.0, 1.0);
+    vec3 lightDirection = normalize(vec3(-0.577, 0.816, 0.72));
+    vec3 halfDirection = normalize(lightDirection + viewDirection);
+    float normalFacing = max(dot(surfaceNormal, viewDirection), 0.0);
+    float halfFacing = max(dot(surfaceNormal, halfDirection), 0.0);
+    vec3 transmittedDirection = refract(
+      vec3(0.0, 0.0, -1.0),
+      surfaceNormal,
+      1.0 / 1.33
+    );
+
     float clickEnvelope = exp(-max(uClickAge, 0.0) * 4.2) * step(0.0, uClickAge);
     float innerPulse = sin(radial * 22.0 - uClickAge * 12.0)
       * clickEnvelope * (1.0 - radial) * uWobble;
     vec2 radialDirection = length(p) > 0.0001 ? normalize(p) : vec2(0.0);
     vec2 refractedP = p * magnification
+      + transmittedDirection.xy
+        / max(-transmittedDirection.z, 0.22)
+        * coarseRadius * (0.035 + cap * 0.065)
       + radialDirection * innerPulse * uLensRadius * 0.032;
     vec2 refractedUv = uLensCenter + toUvSpace(refractedP);
 
@@ -702,19 +838,16 @@ export const lensFragmentShader = /* glsl */ `
     glassColor.r = texture2D(uScene, clamp(refractedUv + spectralOffset, vec2(0.002), vec2(0.998))).r;
     glassColor.g = texture2D(uScene, refractedUv).g;
     glassColor.b = texture2D(uScene, clamp(refractedUv - spectralOffset, vec2(0.002), vec2(0.998))).b;
-    // 発光もレンズ内部の屈折位置から読み、光だけが表面へ貼り付く違和感を避ける。
-    glassColor += texture2D(uBloom, refractedUv).rgb * 0.70;
-
     float luminance = dot(glassColor, vec3(0.2126, 0.7152, 0.0722));
     glassColor = mix(vec3(luminance), glassColor, 1.075);
     glassColor *= 1.025 + cap * 0.018;
     glassColor = mix(glassColor, vec3(0.93, 0.975, 0.97), cap * 0.025);
 
-    float fresnel = pow(smoothstep(0.50, 1.0, radial), 2.3);
-    vec2 normalizedP = p / max(uLensRadius, 0.001);
-    vec2 glintP = (normalizedP - vec2(-0.34, 0.38)) / vec2(0.46, 0.16);
-    float glint = exp(-dot(glintP, glintP) * 2.0) * (0.55 + cap * 0.45);
-    glassColor += vec3(1.0, 0.985, 0.925) * glint * 0.26;
+    float fresnel = 0.028
+      + 0.972 * pow(1.0 - normalFacing, 5.0);
+    float surfaceSpecular = pow(halfFacing, 86.0) * 0.92
+      + pow(halfFacing, 18.0) * 0.070;
+    glassColor += vec3(1.0, 0.985, 0.925) * surfaceSpecular;
     glassColor += vec3(0.12, 0.15, 0.14) * fresnel * 0.12;
 
     vec3 color = mix(baseColor, glassColor, lensMask);
@@ -729,7 +862,5 @@ export const lensFragmentShader = /* glsl */ `
     color += clearRim + spectralRim;
 
     gl_FragColor = vec4(color, 1.0);
-    #include <tonemapping_fragment>
-    #include <colorspace_fragment>
   }
 `

@@ -3,6 +3,9 @@ import * as THREE from 'three'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import {
   bloomFragmentShader,
+  finalCompositeFragmentShader,
+  fishBodyFragmentShader,
+  fishBodyVertexShader,
   fishFragmentShader,
   lensFragmentShader,
   particleFragmentShader,
@@ -14,8 +17,11 @@ import {
 
 // 金魚一匹ぶんの描画情報と、群泳に使う擬似生命パラメータ。
 interface FishState {
+  root: THREE.Group
   mesh: THREE.Mesh<THREE.PlaneGeometry, THREE.ShaderMaterial>
   material: THREE.ShaderMaterial
+  bodyMesh: THREE.Mesh<THREE.SphereGeometry, THREE.ShaderMaterial>
+  bodyMaterial: THREE.ShaderMaterial
   position: THREE.Vector2
   heading: number
   size: number
@@ -156,6 +162,7 @@ onMounted(async () => {
   const bloomHorizontalScene = new THREE.Scene()
   const bloomVerticalScene = new THREE.Scene()
   const lensScene = new THREE.Scene()
+  const finalCompositeScene = new THREE.Scene()
   const underwaterCamera = new THREE.OrthographicCamera(-0.5, 0.5, 0.5, -0.5, 0.1, 10)
   underwaterCamera.position.z = 2
   const passCamera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 10)
@@ -188,10 +195,12 @@ onMounted(async () => {
   }
   const underwaterTarget = new THREE.WebGLRenderTarget(1, 1, renderTargetOptions)
   const waterTarget = new THREE.WebGLRenderTarget(1, 1, renderTargetOptions)
+  const glassCompositeTarget = new THREE.WebGLRenderTarget(1, 1, renderTargetOptions)
   const bloomTargetA = new THREE.WebGLRenderTarget(1, 1, renderTargetOptions)
   const bloomTargetB = new THREE.WebGLRenderTarget(1, 1, renderTargetOptions)
   underwaterTarget.texture.colorSpace = THREE.NoColorSpace
   waterTarget.texture.colorSpace = THREE.NoColorSpace
+  glassCompositeTarget.texture.colorSpace = THREE.NoColorSpace
   bloomTargetA.texture.colorSpace = THREE.NoColorSpace
   bloomTargetB.texture.colorSpace = THREE.NoColorSpace
 
@@ -227,7 +236,7 @@ onMounted(async () => {
 
   // 明部抽出と縦横ぼかしを低解像度で行い、モバイルでも柔らかなブルームを保つ。
   const bloomHorizontalUniforms = {
-    uScene: { value: waterTarget.texture },
+    uScene: { value: glassCompositeTarget.texture },
     uDirection: { value: new THREE.Vector2(1, 0) },
     uPrefilter: { value: 1 }
   }
@@ -262,7 +271,6 @@ onMounted(async () => {
   const rippleWorldPosition = new THREE.Vector2()
   const lensUniforms = {
     uScene: { value: waterTarget.texture },
-    uBloom: { value: bloomTargetB.texture },
     uTime: { value: 0 },
     uAspect: { value: 1 },
     uLensCenter: { value: lensPosition },
@@ -280,10 +288,25 @@ onMounted(async () => {
     uniforms: lensUniforms,
     depthTest: false,
     depthWrite: false,
-    toneMapped: true
+    toneMapped: false
   })
   const lensMesh = new THREE.Mesh(passGeometry, lensMaterial)
   lensScene.add(lensMesh)
+
+  // レンズ合成後の全ハイライトへ同じ光滲みを加え、画面出力時だけ色変換する。
+  const finalCompositeMaterial = new THREE.ShaderMaterial({
+    vertexShader: passVertexShader,
+    fragmentShader: finalCompositeFragmentShader,
+    uniforms: {
+      uScene: { value: glassCompositeTarget.texture },
+      uBloom: { value: bloomTargetB.texture },
+      uBloomStrength: { value: 0.62 }
+    },
+    depthTest: false,
+    depthWrite: false,
+    toneMapped: true
+  })
+  finalCompositeScene.add(new THREE.Mesh(passGeometry, finalCompositeMaterial))
 
   // 白い粒子は一つの Points にまとめ、クリックごとの draw call を増やさない。
   const particleCount = 168
@@ -330,6 +353,8 @@ onMounted(async () => {
   })
 
   const fishGeometry = new THREE.PlaneGeometry(1, 1)
+  // 胴体は全個体で同じ球を共有し、各Group内の非均一スケールで楕円体へ変形する。
+  const fishBodyGeometry = new THREE.SphereGeometry(1, 24, 12)
   const fishes: FishState[] = []
   let fishViewportScale = 1
 
@@ -342,35 +367,61 @@ onMounted(async () => {
     const seed = seededRandom()
     const heading = seededRandom() * Math.PI * 2
     const effectiveSize = size * fishViewportScale
+    // 胴体と尾・ヒレで同じ個体状態を参照し、クリックや消滅の同期漏れを防ぐ。
+    const sharedUniforms = {
+      uTime: { value: 0 },
+      uPhase: { value: phase },
+      uKind: { value: kind },
+      uHit: { value: 0 },
+      uSeed: { value: seed },
+      uVanish: { value: 0 }
+    }
     const material = new THREE.ShaderMaterial({
       vertexShader: passVertexShader,
       fragmentShader: fishFragmentShader,
       uniforms: {
-        uTime: { value: 0 },
-        uPhase: { value: phase },
-        uKind: { value: kind },
-        uHit: { value: 0 },
-        uSeed: { value: seed },
+        ...sharedUniforms,
         uSwim: { value: 1 },
-        uHeading: { value: heading },
-        uVanish: { value: 0 }
+        uHeading: { value: heading }
       },
       transparent: true,
       depthTest: false,
-      depthWrite: false
+      depthWrite: false,
+      toneMapped: false
+    })
+    const bodyMaterial = new THREE.ShaderMaterial({
+      vertexShader: fishBodyVertexShader,
+      fragmentShader: fishBodyFragmentShader,
+      uniforms: sharedUniforms,
+      transparent: true,
+      depthTest: false,
+      depthWrite: false,
+      side: THREE.FrontSide,
+      toneMapped: false
     })
     const mesh = new THREE.Mesh(fishGeometry, material)
+    const bodyMesh = new THREE.Mesh(fishBodyGeometry, bodyMaterial)
+    const root = new THREE.Group()
     const position = new THREE.Vector2()
-    mesh.position.set(position.x, position.y, 0.08 + index * 0.003)
-    mesh.rotation.z = heading
-    mesh.scale.set(effectiveSize * 3, effectiveSize * 1.55, 1)
-    mesh.renderOrder = index + 1
-    mesh.visible = false
-    underwaterScene.add(mesh)
+    root.position.set(position.x, position.y, 0.08 + index * 0.003)
+    root.rotation.z = heading
+    root.scale.setScalar(effectiveSize)
+    root.visible = false
+    mesh.scale.set(3, 1.55, 1)
+    mesh.renderOrder = index * 2 + 1
+    // 平面SDFと同じ局所中心へ、厚みを持つ3D胴体を正確に重ねる。
+    bodyMesh.position.set(0.08, 0, 0.025)
+    bodyMesh.scale.set(1.03, 0.425, 0.34)
+    bodyMesh.renderOrder = index * 2 + 2
+    root.add(mesh, bodyMesh)
+    underwaterScene.add(root)
 
     return {
+      root,
       mesh,
       material,
+      bodyMesh,
+      bodyMaterial,
       position,
       heading,
       size,
@@ -397,6 +448,39 @@ onMounted(async () => {
       vanishing: false,
       vanishProgress: 0
     }
+  }
+
+  // 2Dの尾・ヒレと3D胴体を一つの生き物として移動・変形させる。
+  const syncFishTransform = (
+    fish: FishState,
+    scaleX = 1,
+    scaleY = 1,
+    visualHeading = fish.heading
+  ) => {
+    const effectiveSize = fish.size * fishViewportScale
+    fish.root.position.set(fish.position.x, fish.position.y, fish.root.position.z)
+    fish.root.rotation.z = visualHeading
+    fish.root.scale.set(
+      effectiveSize * scaleX,
+      effectiveSize * scaleY,
+      effectiveSize * Math.sqrt(Math.max(0.01, scaleX * scaleY))
+    )
+    // 微小なロールとピッチで、泳ぐたびに曲面の反射が自然に移動する。
+    fish.bodyMesh.rotation.x = Math.sin(fish.swimTime * 1.7 + fish.phase) * 0.058 * motionAmount
+    fish.bodyMesh.rotation.y = Math.sin(fish.swimTime * 0.92 + fish.phase * 1.3) * 0.024 * motionAmount
+    fish.material.uniforms.uHeading!.value = visualHeading
+  }
+
+  // 共有uniformを一箇所から更新すると、尾・ヒレと胴体の反応が完全に揃う。
+  const syncFishUniforms = (fish: FishState, vanish = 0) => {
+    fish.material.uniforms.uTime!.value = fish.swimTime
+    fish.material.uniforms.uHit!.value = fish.hitEnergy
+    fish.material.uniforms.uSwim!.value = fish.pace
+    fish.material.uniforms.uVanish!.value = vanish
+  }
+
+  const setFishVisible = (fish: FishState, visible: boolean) => {
+    fish.root.visible = visible
   }
 
   const activeFishLimit = () => (width < 640 ? 11 : 15)
@@ -427,6 +511,7 @@ onMounted(async () => {
     const targetHeight = Math.max(1, Math.round(height * pixelRatio))
     underwaterTarget.setSize(targetWidth, targetHeight)
     waterTarget.setSize(targetWidth, targetHeight)
+    glassCompositeTarget.setSize(targetWidth, targetHeight)
     // ブルームだけを約3割へ落とし、広い光滲みとGPU負荷の両方を整える。
     const bloomScale = coarsePointerQuery.matches ? 0.28 : 0.32
     const bloomWidth = Math.max(1, Math.round(targetWidth * bloomScale))
@@ -464,7 +549,7 @@ onMounted(async () => {
         maxX
       )
       fish.position.y = THREE.MathUtils.clamp(fish.position.y, -maxY, maxY)
-      fish.mesh.position.set(fish.position.x, fish.position.y, fish.mesh.position.z)
+      syncFishTransform(fish)
     }
     if (fishes.length > 0 && Math.abs(horizontalScale - 1) > 0.015) {
       for (const ripple of rippleValues) ripple.set(0.5, 0.5, -100, 0)
@@ -558,7 +643,7 @@ onMounted(async () => {
     }
 
     fish.active = true
-    fish.mesh.visible = true
+    setFishVisible(fish, true)
     fish.age = 0
     fish.lifetime = 42 + seededRandom() * 46
     fish.leaving = false
@@ -575,10 +660,8 @@ onMounted(async () => {
     fish.swimTime = fish.phase
     fish.vanishing = false
     fish.vanishProgress = 0
-    fish.mesh.position.set(fish.position.x, fish.position.y, fish.mesh.position.z)
-    fish.material.uniforms.uHit!.value = 0
-    fish.material.uniforms.uHeading!.value = fish.heading
-    fish.material.uniforms.uVanish!.value = 0
+    syncFishTransform(fish)
+    syncFishUniforms(fish)
   }
 
   // 初期密度は控えめにし、数秒後から画面外スポーンが見える余白を残す。
@@ -593,7 +676,7 @@ onMounted(async () => {
       Math.sin(angle) * radius
     )
     fish.heading = angle + Math.PI * 0.5 + (fish.seed - 0.5) * 0.5
-    fish.mesh.position.set(fish.position.x, fish.position.y, fish.mesh.position.z)
+    syncFishTransform(fish)
   }
 
   // 金魚の輪郭から白い光粒を放ち、泳ぐ向きと水中の風へ流す。
@@ -683,25 +766,22 @@ onMounted(async () => {
       fish.swimTime += dt * (0.95 + fish.pace * 0.32)
       fish.position.x += (Math.cos(fish.heading) * 0.009 + 0.006) * dt
       fish.position.y += (Math.sin(fish.heading) * 0.006 + 0.004) * dt
-      fish.mesh.position.set(fish.position.x, fish.position.y, fish.mesh.position.z)
-      fish.mesh.rotation.z = fish.heading + Math.sin(elapsed * 8 + fish.phase) * dissolveEase * 0.045
-      fish.mesh.scale.set(
-        effectiveSize * 3 * (1 - dissolveEase * 0.12),
-        effectiveSize * 1.55 * (1 + dissolveEase * 0.08),
-        1
+      const visualHeading = fish.heading
+        + Math.sin(elapsed * 8 + fish.phase) * dissolveEase * 0.045
+      syncFishTransform(
+        fish,
+        1 - dissolveEase * 0.12,
+        1 + dissolveEase * 0.08,
+        visualHeading
       )
-      fish.material.uniforms.uTime!.value = fish.swimTime
-      fish.material.uniforms.uSwim!.value = fish.pace
-      fish.material.uniforms.uHeading!.value = fish.heading
-      fish.material.uniforms.uVanish!.value = dissolveEase
       fish.hitEnergy *= Math.exp(-4.5 * dt)
-      fish.material.uniforms.uHit!.value = fish.hitEnergy
+      syncFishUniforms(fish, dissolveEase)
 
       if (fish.vanishProgress >= 1) {
         fish.active = false
-        fish.mesh.visible = false
+        setFishVisible(fish, false)
         fish.vanishing = false
-        fish.material.uniforms.uVanish!.value = 0
+        syncFishUniforms(fish)
         // 消えた直後は補充待ちを短くし、画面外から次の個体が現れる流れを見せる。
         nextFishSpawn = Math.min(nextFishSpawn, 0.72 + seededRandom() * 0.58)
       }
@@ -831,24 +911,18 @@ onMounted(async () => {
       )
     ) {
       fish.active = false
-      fish.mesh.visible = false
+      setFishVisible(fish, false)
       return
     }
 
     fish.hitEnergy *= Math.exp(-dt * 4.5)
     const hitRipple = fish.hitEnergy * Math.sin(elapsed * 18 + fish.phase)
-    fish.mesh.position.set(fish.position.x, fish.position.y, fish.mesh.position.z)
-    fish.mesh.rotation.z = fish.heading
-    fish.mesh.scale.set(
-      effectiveSize * 3 * (1 + hitRipple * 0.075),
-      effectiveSize * 1.55 * (1 - hitRipple * 0.052),
-      1
+    syncFishTransform(
+      fish,
+      1 + hitRipple * 0.075,
+      1 - hitRipple * 0.052
     )
-    fish.material.uniforms.uTime!.value = fish.swimTime
-    fish.material.uniforms.uHit!.value = fish.hitEnergy
-    fish.material.uniforms.uSwim!.value = fish.pace
-    fish.material.uniforms.uHeading!.value = fish.heading
-    fish.material.uniforms.uVanish!.value = 0
+    syncFishUniforms(fish)
 
     fish.nextRipple -= dt * (0.45 + motionAmount * 0.55)
     if (fish.nextRipple <= 0) {
@@ -877,7 +951,7 @@ onMounted(async () => {
     let closestDistance = Number.POSITIVE_INFINITY
 
     for (const fish of fishes) {
-      if (!fish.active || !fish.mesh.visible || fish.vanishing) continue
+      if (!fish.active || !fish.root.visible || fish.vanishing) continue
       const effectiveSize = fish.size * fishViewportScale
       // 見た目は小さくしても、指で押しやすい最小ヒット領域は維持する。
       const hitSize = Math.max(effectiveSize * 1.2, 18 / height)
@@ -1152,12 +1226,14 @@ onMounted(async () => {
     renderer.render(underwaterScene, underwaterCamera)
     renderer.setRenderTarget(waterTarget)
     renderer.render(waterScene, passCamera)
+    renderer.setRenderTarget(glassCompositeTarget)
+    renderer.render(lensScene, passCamera)
     renderer.setRenderTarget(bloomTargetA)
     renderer.render(bloomHorizontalScene, passCamera)
     renderer.setRenderTarget(bloomTargetB)
     renderer.render(bloomVerticalScene, passCamera)
     renderer.setRenderTarget(null)
-    renderer.render(lensScene, passCamera)
+    renderer.render(finalCompositeScene, passCamera)
   }
 
   animationFrame = requestAnimationFrame(animate)
@@ -1182,8 +1258,12 @@ onMounted(async () => {
     reducedMotionQuery.removeEventListener('change', onReducedMotionChange)
     if (keyboardReleaseTimer) clearTimeout(keyboardReleaseTimer)
     // GPU上に確保した個体・粒子・全画面パスの資源を明示的に解放する。
-    for (const fish of fishes) fish.material.dispose()
+    for (const fish of fishes) {
+      fish.material.dispose()
+      fish.bodyMaterial.dispose()
+    }
     fishGeometry.dispose()
+    fishBodyGeometry.dispose()
     particleGeometry.dispose()
     particleMaterial.dispose()
     passGeometry.dispose()
@@ -1193,8 +1273,10 @@ onMounted(async () => {
     bloomHorizontalMaterial.dispose()
     bloomVerticalMaterial.dispose()
     lensMaterial.dispose()
+    finalCompositeMaterial.dispose()
     underwaterTarget.dispose()
     waterTarget.dispose()
+    glassCompositeTarget.dispose()
     bloomTargetA.dispose()
     bloomTargetB.dispose()
     renderer.dispose()
