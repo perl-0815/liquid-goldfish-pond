@@ -94,7 +94,8 @@ export const sandFragmentShader = /* glsl */ `
     float vignette = smoothstep(0.18, 0.72, edgeDistance);
     color *= 1.035 - vignette * 0.105;
 
-    gl_FragColor = vec4(color, 1.0);
+    // RGBは湖底として描きつつ、Aは後段で金魚だけを識別する光学マスクへ空けておく。
+    gl_FragColor = vec4(color, 0.0);
   }
 `
 
@@ -226,10 +227,21 @@ export const fishFragmentShader = /* glsl */ `
     vec2 bodyNormalLocal = bodyNormalSeed / max(length(bodyNormalSeed), 0.0001);
     vec2 bodyNormalWorld = headingRotation * bodyNormalLocal;
     vec2 screenLightDirection = normalize(vec2(-0.58, 0.82));
-    float bodyLightFacing = pow(max(dot(bodyNormalWorld, screenLightDirection), 0.0), 1.7);
+    float rawBodyLightFacing = max(dot(bodyNormalWorld, screenLightDirection), 0.0);
+    float bodyLightFacing = pow(rawBodyLightFacing, 1.7);
     float contourBand = body * smoothstep(0.58, 0.94, bodyDistance);
     float specular = contourBand * bodyLightFacing;
     bodyColor += vec3(1.0, 0.94, 0.80) * specular * mix(0.19, 0.28, uKind);
+
+    // 鱗の一部だけに鋭い反射芯を置き、後段ブルームで小さな煌めきとして拾わせる。
+    float scaleSparkle = pow(scalePattern, 9.0)
+      * contourBand
+      * pow(rawBodyLightFacing, 4.2);
+    scaleSparkle *= 0.82
+      + sin(uTime * 1.75 + uSeed * 18.0) * 0.18;
+    bodyColor += vec3(1.0, 0.955, 0.82)
+      * scaleSparkle
+      * mix(0.14, 0.22, uKind);
 
     float finRay = 0.5 + 0.5 * sin(tailP.y / max(tailWidth, 0.05) * 17.0 + tailZone * 4.0);
     vec3 redFin = mix(redDeep, redGold, 0.28 + finRay * 0.16);
@@ -310,6 +322,46 @@ export const particleFragmentShader = /* glsl */ `
     float alpha = (softDisc * 0.66 + core * 0.28) * vAlpha;
     if (alpha < 0.003) discard;
     gl_FragColor = vec4(vec3(1.0, 0.985, 0.925), alpha);
+  }
+`
+
+export const bloomFragmentShader = /* glsl */ `
+  varying vec2 vUv;
+
+  uniform sampler2D uScene;
+  uniform vec2 uDirection;
+  uniform float uPrefilter;
+
+  vec3 prefilterBloom(vec3 color) {
+    // 赤い胴体や砂そのものではなく、白金色へ寄った反射だけを抽出する。
+    float luminance = dot(color, vec3(0.2126, 0.7152, 0.0722));
+    float whiteness = min(color.r, min(color.g, color.b));
+    float brightness = max(luminance, whiteness * 1.20);
+    float softKnee = smoothstep(0.34, 0.78, brightness);
+    float reflectionBias = mix(
+      0.42,
+      1.0,
+      smoothstep(0.10, 0.46, whiteness)
+    );
+    return color * softKnee * softKnee * reflectionBias;
+  }
+
+  vec3 readBloom(vec2 uv) {
+    vec3 color = texture2D(
+      uScene,
+      clamp(uv, vec2(0.002), vec2(0.998))
+    ).rgb;
+    return mix(color, prefilterBloom(color), uPrefilter);
+  }
+
+  void main() {
+    // 線形補間を利用した5サンプルのGaussianで、低解像度でも滑らかな光滲みにする。
+    vec3 color = readBloom(vUv) * 0.227027;
+    color += readBloom(vUv + uDirection * 1.384615) * 0.316216;
+    color += readBloom(vUv - uDirection * 1.384615) * 0.316216;
+    color += readBloom(vUv + uDirection * 3.230769) * 0.070270;
+    color += readBloom(vUv - uDirection * 3.230769) * 0.070270;
+    gl_FragColor = vec4(color, 1.0);
   }
 `
 
@@ -406,14 +458,27 @@ export const waterFragmentShader = /* glsl */ `
     normalField *= inversesqrt(
       1.0 + normalLength * normalLength / (2.05 * 2.05)
     );
-    // CSSピクセル基準にして、スマートフォンと大画面で歪みの強さを揃える。
-    vec2 refractOffset = normalField * vec2(2.7) / max(uResolution, vec2(1.0));
-    vec2 sampleUv = clamp(vUv + refractOffset, vec2(0.002), vec2(0.998));
-    vec2 redUv = clamp(vUv + refractOffset * 1.14, vec2(0.002), vec2(0.998));
-    vec2 blueUv = clamp(vUv + refractOffset * 0.88, vec2(0.002), vec2(0.998));
+    // 湖底と魚を異なる深さとして屈折させ、背景に対して魚の輪郭を僅かに泳がせる。
+    vec2 safeResolution = max(uResolution, vec2(1.0));
+    vec2 floorOffset = normalField * vec2(3.15) / safeResolution;
+    vec2 fishOffset = normalField * vec2(2.35) / safeResolution;
+    vec2 floorUv = clamp(vUv + floorOffset, vec2(0.002), vec2(0.998));
+    vec2 fishUv = clamp(vUv + fishOffset, vec2(0.002), vec2(0.998));
+    vec4 floorSample = texture2D(uScene, floorUv);
+    vec4 fishSample = texture2D(uScene, fishUv);
+    // 単体0.18の湖底影が二枚重なっても除外し、魚本体と白粒子だけを拾う。
+    float submergedMask = smoothstep(
+      0.34,
+      0.72,
+      max(floorSample.a, fishSample.a)
+    );
+    float submergedEdge = 4.0 * submergedMask * (1.0 - submergedMask);
+    vec2 selectedOffset = mix(floorOffset, fishOffset, submergedMask);
+    vec2 redUv = clamp(vUv + selectedOffset * 1.14, vec2(0.002), vec2(0.998));
+    vec2 blueUv = clamp(vUv + selectedOffset * 0.88, vec2(0.002), vec2(0.998));
     vec3 sceneColor;
     sceneColor.r = texture2D(uScene, redUv).r;
-    sceneColor.g = texture2D(uScene, sampleUv).g;
+    sceneColor.g = mix(floorSample.g, fishSample.g, submergedMask);
     sceneColor.b = texture2D(uScene, blueUv).b;
 
     float movingLight = sin((p.x - p.y) * 18.0 + uTime * 0.23) * 0.5 + 0.5;
@@ -429,16 +494,73 @@ export const waterFragmentShader = /* glsl */ `
       vec3(0.0, 0.0, 1.0)
     ), 0.0), 32.0);
     waterGlint *= mix(0.30, 1.0, waveCoherence);
+
+    // 屈折座標とは分離した微細法線で、輪郭を震わせず小さな反射だけを瞬かせる。
+    vec2 microFacet = vec2(
+      sin(dot(p, vec2(79.0, 53.0)) + uTime * 0.74),
+      cos(dot(p, vec2(47.0, -83.0)) - uTime * 0.61)
+    ) * 0.045 * uMotion;
+    vec3 sparkleNormal = normalize(vec3(
+      -(normalField + microFacet) * 0.46,
+      1.0
+    ));
+    float sparkleAlignment = max(dot(
+      reflect(-lightDirection3d, sparkleNormal),
+      vec3(0.0, 0.0, 1.0)
+    ), 0.0);
+    float facetPhase = sin(
+      dot(p, vec2(113.0, -97.0))
+      + uTime * 1.05
+      + rippleHeight * 2.4
+    ) * 0.5 + 0.5;
+    float twinkle = mix(0.58, 1.0, smoothstep(0.72, 0.98, facetPhase));
+    float glintCore = pow(sparkleAlignment, 48.0)
+      * twinkle
+      * mix(0.32, 1.0, waveCoherence);
+    float glintGlow = pow(sparkleAlignment, 9.0)
+      * mix(0.30, 1.0, waveCoherence);
+    float ringGlow = pow(clamp(ringLight, 0.0, 1.0), 0.58)
+      * smoothstep(0.06, 0.34, rippleSupport);
+
     sceneColor = mix(sceneColor, vec3(0.77, 0.89, 0.82), 0.023);
     sceneColor += vec3(0.95, 1.0, 0.91) * movingLight * 0.022;
+    sceneColor *= 1.0 - (1.0 - movingLight) * 0.014;
     sceneColor += vec3(1.0, 0.96, 0.80) * surfaceHighlight * 0.034;
     sceneColor *= 1.0 - surfaceShadow * 0.040;
-    sceneColor += vec3(1.0, 0.97, 0.83) * waterGlint * 0.105;
+    sceneColor += vec3(1.0, 0.97, 0.83) * waterGlint * 0.085;
+    sceneColor += vec3(1.0, 0.975, 0.86) * glintCore * 0.155;
+    sceneColor += vec3(1.0, 0.95, 0.79) * glintGlow * 0.014;
     sceneColor += vec3(0.98, 0.95, 0.78) * ringLight * 0.096;
+    sceneColor += vec3(1.0, 0.95, 0.77) * ringGlow * 0.016;
     sceneColor *= 1.0 - ringShadow * 0.052;
     sceneColor += vec3(0.88, 0.86, 0.69) * max(ringShade, 0.0) * 0.040;
     sceneColor -= vec3(0.31, 0.23, 0.14) * max(-ringShade, 0.0) * 0.034;
     sceneColor += vec3(1.0, 0.955, 0.76) * constructiveInterference * 0.066;
+
+    // 魚だけへ水面の明暗・波間光・青緑の吸収色を少し強く重ね、水中の層を作る。
+    float fishLight = submergedMask * clamp(
+      surfaceHighlight * 0.65
+      + ringLight * 0.45
+      + pow(movingLight, 2.2) * 0.28,
+      0.0,
+      1.0
+    );
+    float fishShade = submergedMask * clamp(
+      surfaceShadow * 0.65 + ringShadow * 0.45,
+      0.0,
+      1.0
+    );
+    sceneColor = mix(
+      sceneColor,
+      sceneColor * vec3(0.92, 0.985, 0.96),
+      submergedMask * 0.22
+    );
+    sceneColor += vec3(1.0, 0.93, 0.75) * fishLight * 0.052;
+    sceneColor *= 1.0 - fishShade * 0.062;
+    sceneColor += vec3(0.94, 0.98, 0.88)
+      * submergedEdge * max(lightSlope, 0.0) * 0.030;
+    sceneColor -= vec3(0.18, 0.13, 0.08)
+      * submergedEdge * max(-lightSlope, 0.0) * 0.026;
 
     // レンズが湖底へ落とす影と集光リングを、強めに屈折したUVで波と一緒に揺らす。
     float lensFloorRadius = max(0.001, uLensRadius * uLensScale);
@@ -447,7 +569,7 @@ export const waterFragmentShader = /* glsl */ `
       + vec2(awayFromLight.x / max(uAspect, 0.001), awayFromLight.y)
         * lensFloorRadius * 0.26;
     vec2 projectedUv = clamp(
-      vUv + refractOffset * 1.48,
+      vUv + floorOffset * 1.48,
       vec2(0.002),
       vec2(0.998)
     );
@@ -496,6 +618,7 @@ export const lensFragmentShader = /* glsl */ `
   varying vec2 vUv;
 
   uniform sampler2D uScene;
+  uniform sampler2D uBloom;
   uniform float uTime;
   uniform float uAspect;
   uniform vec2 uLensCenter;
@@ -512,7 +635,9 @@ export const lensFragmentShader = /* glsl */ `
   }
 
   void main() {
-    vec3 baseColor = texture2D(uScene, vUv).rgb;
+    // トーンマッピング前に低解像度ブルームを足し、明部の階調を自然に圧縮する。
+    vec3 baseBloom = texture2D(uBloom, vUv).rgb;
+    vec3 baseColor = texture2D(uScene, vUv).rgb + baseBloom * 0.62;
     vec2 p = (vUv - uLensCenter) * vec2(uAspect, 1.0);
     float coarseRadius = max(0.001, uLensRadius * uLensScale);
     // レンズから十分離れた画素は早期終了して、多重サンプリングを避ける。
@@ -577,6 +702,8 @@ export const lensFragmentShader = /* glsl */ `
     glassColor.r = texture2D(uScene, clamp(refractedUv + spectralOffset, vec2(0.002), vec2(0.998))).r;
     glassColor.g = texture2D(uScene, refractedUv).g;
     glassColor.b = texture2D(uScene, clamp(refractedUv - spectralOffset, vec2(0.002), vec2(0.998))).b;
+    // 発光もレンズ内部の屈折位置から読み、光だけが表面へ貼り付く違和感を避ける。
+    glassColor += texture2D(uBloom, refractedUv).rgb * 0.70;
 
     float luminance = dot(glassColor, vec3(0.2126, 0.7152, 0.0722));
     glassColor = mix(vec3(luminance), glassColor, 1.075);

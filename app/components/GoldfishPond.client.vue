@@ -2,6 +2,7 @@
 import * as THREE from 'three'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import {
+  bloomFragmentShader,
   fishFragmentShader,
   lensFragmentShader,
   particleFragmentShader,
@@ -152,6 +153,8 @@ onMounted(async () => {
 
   const underwaterScene = new THREE.Scene()
   const waterScene = new THREE.Scene()
+  const bloomHorizontalScene = new THREE.Scene()
+  const bloomVerticalScene = new THREE.Scene()
   const lensScene = new THREE.Scene()
   const underwaterCamera = new THREE.OrthographicCamera(-0.5, 0.5, 0.5, -0.5, 0.1, 10)
   underwaterCamera.position.z = 2
@@ -185,8 +188,12 @@ onMounted(async () => {
   }
   const underwaterTarget = new THREE.WebGLRenderTarget(1, 1, renderTargetOptions)
   const waterTarget = new THREE.WebGLRenderTarget(1, 1, renderTargetOptions)
+  const bloomTargetA = new THREE.WebGLRenderTarget(1, 1, renderTargetOptions)
+  const bloomTargetB = new THREE.WebGLRenderTarget(1, 1, renderTargetOptions)
   underwaterTarget.texture.colorSpace = THREE.NoColorSpace
   waterTarget.texture.colorSpace = THREE.NoColorSpace
+  bloomTargetA.texture.colorSpace = THREE.NoColorSpace
+  bloomTargetB.texture.colorSpace = THREE.NoColorSpace
 
   const rippleValues = Array.from(
     { length: 10 },
@@ -218,6 +225,36 @@ onMounted(async () => {
   const waterMesh = new THREE.Mesh(passGeometry, waterMaterial)
   waterScene.add(waterMesh)
 
+  // 明部抽出と縦横ぼかしを低解像度で行い、モバイルでも柔らかなブルームを保つ。
+  const bloomHorizontalUniforms = {
+    uScene: { value: waterTarget.texture },
+    uDirection: { value: new THREE.Vector2(1, 0) },
+    uPrefilter: { value: 1 }
+  }
+  const bloomVerticalUniforms = {
+    uScene: { value: bloomTargetA.texture },
+    uDirection: { value: new THREE.Vector2(0, 1) },
+    uPrefilter: { value: 0 }
+  }
+  const bloomHorizontalMaterial = new THREE.ShaderMaterial({
+    vertexShader: passVertexShader,
+    fragmentShader: bloomFragmentShader,
+    uniforms: bloomHorizontalUniforms,
+    depthTest: false,
+    depthWrite: false,
+    toneMapped: false
+  })
+  const bloomVerticalMaterial = new THREE.ShaderMaterial({
+    vertexShader: passVertexShader,
+    fragmentShader: bloomFragmentShader,
+    uniforms: bloomVerticalUniforms,
+    depthTest: false,
+    depthWrite: false,
+    toneMapped: false
+  })
+  bloomHorizontalScene.add(new THREE.Mesh(passGeometry, bloomHorizontalMaterial))
+  bloomVerticalScene.add(new THREE.Mesh(passGeometry, bloomVerticalMaterial))
+
   const lensTarget = new THREE.Vector2(0.5, 0.5)
   const lensPosition = new THREE.Vector2(0.5, 0.5)
   const lensVelocity = new THREE.Vector2()
@@ -225,6 +262,7 @@ onMounted(async () => {
   const rippleWorldPosition = new THREE.Vector2()
   const lensUniforms = {
     uScene: { value: waterTarget.texture },
+    uBloom: { value: bloomTargetB.texture },
     uTime: { value: 0 },
     uAspect: { value: 1 },
     uLensCenter: { value: lensPosition },
@@ -385,14 +423,18 @@ onMounted(async () => {
 
     renderer.setPixelRatio(pixelRatio)
     renderer.setSize(width, height, false)
-    underwaterTarget.setSize(
-      Math.max(1, Math.round(width * pixelRatio)),
-      Math.max(1, Math.round(height * pixelRatio))
-    )
-    waterTarget.setSize(
-      Math.max(1, Math.round(width * pixelRatio)),
-      Math.max(1, Math.round(height * pixelRatio))
-    )
+    const targetWidth = Math.max(1, Math.round(width * pixelRatio))
+    const targetHeight = Math.max(1, Math.round(height * pixelRatio))
+    underwaterTarget.setSize(targetWidth, targetHeight)
+    waterTarget.setSize(targetWidth, targetHeight)
+    // ブルームだけを約3割へ落とし、広い光滲みとGPU負荷の両方を整える。
+    const bloomScale = coarsePointerQuery.matches ? 0.28 : 0.32
+    const bloomWidth = Math.max(1, Math.round(targetWidth * bloomScale))
+    const bloomHeight = Math.max(1, Math.round(targetHeight * bloomScale))
+    bloomTargetA.setSize(bloomWidth, bloomHeight)
+    bloomTargetB.setSize(bloomWidth, bloomHeight)
+    bloomHorizontalUniforms.uDirection.value.set(1 / bloomWidth, 0)
+    bloomVerticalUniforms.uDirection.value.set(0, 1 / bloomHeight)
     particleMaterial.uniforms.uPixelRatio!.value = pixelRatio
 
     underwaterCamera.left = -aspect * 0.5
@@ -1110,6 +1152,10 @@ onMounted(async () => {
     renderer.render(underwaterScene, underwaterCamera)
     renderer.setRenderTarget(waterTarget)
     renderer.render(waterScene, passCamera)
+    renderer.setRenderTarget(bloomTargetA)
+    renderer.render(bloomHorizontalScene, passCamera)
+    renderer.setRenderTarget(bloomTargetB)
+    renderer.render(bloomVerticalScene, passCamera)
     renderer.setRenderTarget(null)
     renderer.render(lensScene, passCamera)
   }
@@ -1144,9 +1190,13 @@ onMounted(async () => {
     backgroundGeometry.dispose()
     backgroundMaterial.dispose()
     waterMaterial.dispose()
+    bloomHorizontalMaterial.dispose()
+    bloomVerticalMaterial.dispose()
     lensMaterial.dispose()
     underwaterTarget.dispose()
     waterTarget.dispose()
+    bloomTargetA.dispose()
+    bloomTargetB.dispose()
     renderer.dispose()
   }
 })
