@@ -1,9 +1,11 @@
 <script setup lang="ts">
+// 通常の検索結果とSNS共有カードで紹介文がずれないよう、各メタタグから同じ文面を参照する。
 const description = '金魚とレンズ。夏のチルクリッカー。'
 const requestUrl = useRequestURL()
 // 共有先がどのホストでも画像へ到達できるよう、実際のリクエスト元から絶対URLを作る。
 const previewImageUrl = new URL('/og-image.png', requestUrl.origin).href
 
+// JavaScriptを実行しないクローラーにも届くよう、NuxtのSSR段階で検索・共有用メタデータをheadへ出力する。
 useSeoMeta({
   title: '水鏡の金魚',
   description,
@@ -21,6 +23,7 @@ useSeoMeta({
   twitterImage: previewImageUrl
 })
 
+// manifest外でも参照されるfaviconとiOS固有のホーム画面表示は、文書のheadで明示する。
 useHead({
   link: [
     // ユーザーが追加した原画を、そのままブラウザーのfaviconとして使う。

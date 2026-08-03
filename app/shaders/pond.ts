@@ -1,3 +1,14 @@
+/**
+ * 池の描画で使うシェーダー一式。
+ *
+ * 描画順は「湖底・魚・粒子 → 水面の屈折 → レンズ → 横/縦ブルーム → 最終合成」。
+ * フルスクリーンパスのUVは常に左下(0, 0)〜右上(1, 1)で、距離を扱う箇所では
+ * 対象の中心をUVから差し引き、`vec2(uAspect, 1.0)`を掛けて縦幅基準の座標へ直す。
+ * また水中ターゲットのAは最終透過率ではなく、後段の水面パスが湖底と魚・白粒子を
+ * 異なる深さで屈折させるための光学マスクとして受け渡している。
+ */
+
+/** UVをそのまま渡し、全画面パスと魚の平面メッシュで共有する頂点シェーダー。 */
 export const passVertexShader = /* glsl */ `
   varying vec2 vUv;
 
@@ -8,6 +19,7 @@ export const passVertexShader = /* glsl */ `
   }
 `
 
+/** 湖底の砂、砂粒、波間から落ちる光を生成する水中レイヤーの背景パス。 */
 export const sandFragmentShader = /* glsl */ `
   varying vec2 vUv;
 
@@ -15,12 +27,14 @@ export const sandFragmentShader = /* glsl */ `
   uniform float uAspect;
   uniform vec2 uResolution;
 
+  // 連続座標から再現可能な疑似乱数を作り、砂模様の格子点値として使う。
   float hash21(vec2 p) {
     p = fract(p * vec2(123.34, 456.21));
     p += dot(p, p + 45.32);
     return fract(p.x * p.y);
   }
 
+  // 格子点の乱数を3次補間し、セル境界で滑らかにつながる値ノイズにする。
   float valueNoise(vec2 p) {
     vec2 i = floor(p);
     vec2 f = fract(p);
@@ -46,9 +60,11 @@ export const sandFragmentShader = /* glsl */ `
   }
 
   void main() {
+    // アスペクト補正により、縦横どちらの画面でも砂模様の尺度を揃える。
     vec2 p = (vUv - 0.5) * vec2(uAspect, 1.0);
     float slowTime = uTime * 0.055;
 
+    // 低周波は地形の大きな色むら、高周波は砂の細部、正弦波は緩い砂丘を担う。
     float broadSand = fbm(p * 2.4);
     float fineSand = fbm(p * 11.0 + 9.7);
     float dune = sin(p.x * 5.1 + p.y * 2.7 + broadSand * 3.2) * 0.5 + 0.5;
@@ -90,6 +106,7 @@ export const sandFragmentShader = /* glsl */ `
     color -= vec3(0.145, 0.105, 0.052) * darkSpeck * 0.34;
     color += vec3(0.205, 0.160, 0.085) * paleSpeck * 0.22;
 
+    // UVそのものを使うことで、模様とは独立した画面周辺の自然な減光にする。
     float edgeDistance = length((vUv - 0.5) * vec2(0.74, 1.0));
     float vignette = smoothstep(0.18, 0.72, edgeDistance);
     color *= 1.035 - vignette * 0.105;
@@ -99,6 +116,7 @@ export const sandFragmentShader = /* glsl */ `
   }
 `
 
+/** 魚の平面メッシュ上に、尾・上下のヒレ・湖底影を距離ベースの滑らかなマスクで描くパス。 */
 export const fishFragmentShader = /* glsl */ `
   varying vec2 vUv;
 
@@ -111,11 +129,13 @@ export const fishFragmentShader = /* glsl */ `
   uniform float uHeading;
   uniform float uVanish;
 
+  // 楕円の正規化距離を、softness幅のsmoothstepで境界を滑らかにしたマスクへ変換する。
   float ellipseMask(vec2 p, vec2 center, vec2 radius, float softness) {
     float d = length((p - center) / radius);
     return 1.0 - smoothstep(1.0 - softness, 1.0 + softness, d);
   }
 
+  // uSeedを混ぜ、個体ごとに同じ形で再現される消滅ノイズを作る。
   float fishHash(vec2 p) {
     return fract(sin(dot(p, vec2(127.1, 311.7)) + uSeed * 19.7) * 43758.5453);
   }
@@ -132,6 +152,7 @@ export const fishFragmentShader = /* glsl */ `
   }
 
   void main() {
+    // PlaneGeometryの拡大率(3.0, 1.55)と同じ魚ローカル座標へUVを展開する。
     vec2 p = (vUv - 0.5) * vec2(3.0, 1.55);
     // CPU側で積算した泳動時間を使い、緩急が変わっても尾の位相を飛ばさない。
     float flutter = sin(uTime * (3.15 + uSeed * 0.35) + uPhase);
@@ -150,6 +171,7 @@ export const fishFragmentShader = /* glsl */ `
 
     vec2 bodyP = vec2((p.x - 0.08) / 1.03, p.y / 0.425);
     float bodyDistance = length(bodyP);
+    // 胴体自体は別メッシュで描くため、このマスクはヒレとの重なりを抑える用途に限る。
     float body = 1.0 - smoothstep(0.94, 1.025, bodyDistance);
 
     // 魚の回転を打ち消せる座標を作り、照明だけは画面左上に固定する。
@@ -207,6 +229,7 @@ export const fishFragmentShader = /* glsl */ `
     float finRay = 0.5 + 0.5 * sin(tailP.y / max(tailWidth, 0.05) * 17.0 + tailZone * 4.0);
     vec3 redFin = mix(redDeep, redGold, 0.28 + finRay * 0.16);
     vec3 blackFin = mix(blackDeep, blackGold, 0.18 + finRay * 0.10);
+    // uKind=0は赤、1は黒。中間値でも補間できる配色としてまとめておく。
     vec3 finColor = mix(redFin, blackFin, uKind);
 
     // 胴体は3Dメッシュへ任せ、ここでは透ける尾・ヒレと湖底影だけを描く。
@@ -253,11 +276,13 @@ export const fishFragmentShader = /* glsl */ `
   }
 `
 
+/** 楕円体のオブジェクト座標と、非均一スケール補正済みのビュー法線を胴体へ渡す。 */
 export const fishBodyVertexShader = /* glsl */ `
   varying vec3 vObjectPosition;
   varying vec3 vViewNormal;
 
   void main() {
+    // 鱗と消滅模様は魚と一緒に動く必要があるため、変形前の局所座標を保持する。
     vObjectPosition = position;
     // normalMatrixに非均一スケールの逆転置が含まれ、楕円体の正しい曲面法線になる。
     vViewNormal = normalize(normalMatrix * normal);
@@ -265,6 +290,7 @@ export const fishBodyVertexShader = /* glsl */ `
   }
 `
 
+/** 3D楕円体の胴体に、体色・鱗・水中光沢・消滅境界を与えるフラグメントパス。 */
 export const fishBodyFragmentShader = /* glsl */ `
   varying vec3 vObjectPosition;
   varying vec3 vViewNormal;
@@ -276,6 +302,7 @@ export const fishBodyFragmentShader = /* glsl */ `
   uniform float uSeed;
   uniform float uVanish;
 
+  // 平面の尾・ヒレと同じhash式で個体差を共有し、同じ閾値推移で消滅タイミングを揃える。
   float bodyHash(vec2 p) {
     return fract(sin(dot(p, vec2(127.1, 311.7)) + uSeed * 19.7) * 43758.5453);
   }
@@ -292,6 +319,7 @@ export const fishBodyFragmentShader = /* glsl */ `
   }
 
   void main() {
+    // 法線・光源・視線はすべてビュー空間で揃え、魚の移動とは独立した照明にする。
     vec3 normalDirection = normalize(vViewNormal);
     vec3 viewDirection = vec3(0.0, 0.0, 1.0);
     vec3 lightDirection = normalize(vec3(-0.577, 0.816, 0.72));
@@ -359,6 +387,7 @@ export const fishBodyFragmentShader = /* glsl */ `
     bodyColor = mix(bodyColor, vec3(1.0, 0.78, 0.39), uHit * 0.32);
 
     // 2Dの尾・ヒレと同じノイズ閾値で、3D胴体も粒子へほどけるように消す。
+    // 球面上で一方向の投影が引き伸びないよう、位置に応じてXY投影とXZ投影を混ぜる。
     vec2 dissolveCoordinates = mix(
       vObjectPosition.xy,
       vObjectPosition.xz,
@@ -392,6 +421,7 @@ export const fishBodyFragmentShader = /* glsl */ `
   }
 `
 
+/** CPU更新の位置・透明度・CSSピクセル粒径を、単一のPoints描画へ渡す頂点シェーダー。 */
 export const particleVertexShader = /* glsl */ `
   attribute float aAlpha;
   attribute float aSize;
@@ -408,11 +438,13 @@ export const particleVertexShader = /* glsl */ `
   }
 `
 
+/** 各ポイントスプライトを、白い芯を持つ柔らかな円形粒子へ整形する。 */
 export const particleFragmentShader = /* glsl */ `
   varying float vAlpha;
 
   void main() {
     // 中心だけ少し明るい柔らかな円にし、外縁をふんわり消す。
+    // gl_PointCoordは各スプライト内の0〜1座標なので、0.5を引いて中心原点へ直す。
     vec2 p = gl_PointCoord - 0.5;
     float distanceToCenter = length(p) * 2.0;
     float softDisc = 1.0 - smoothstep(0.18, 1.0, distanceToCenter);
@@ -423,6 +455,7 @@ export const particleFragmentShader = /* glsl */ `
   }
 `
 
+/** 明部抽出と1方向Gaussianぼかしを兼ね、横・縦の2パスでブルームを作る。 */
 export const bloomFragmentShader = /* glsl */ `
   varying vec2 vUv;
 
@@ -445,6 +478,7 @@ export const bloomFragmentShader = /* glsl */ `
   }
 
   vec3 readBloom(vec2 uv) {
+    // uPrefilter=1の横パスだけ明部を抽出し、縦パスでは既に抽出済みの色をそのままぼかす。
     vec3 color = texture2D(
       uScene,
       clamp(uv, vec2(0.002), vec2(0.998))
@@ -454,6 +488,7 @@ export const bloomFragmentShader = /* glsl */ `
 
   void main() {
     // 線形補間を利用した5サンプルのGaussianで、低解像度でも滑らかな光滲みにする。
+    // uDirectionはCPU側で1テクセル幅に設定され、同じ式を横方向・縦方向へ再利用する。
     vec3 color = readBloom(vUv) * 0.227027;
     color += readBloom(vUv + uDirection * 1.384615) * 0.316216;
     color += readBloom(vUv - uDirection * 1.384615) * 0.316216;
@@ -463,6 +498,7 @@ export const bloomFragmentShader = /* glsl */ `
   }
 `
 
+/** レンズ合成済みの像へブルームを足し、表示用トーンマップと色空間変換を行う最終パス。 */
 export const finalCompositeFragmentShader = /* glsl */ `
   varying vec2 vUv;
 
@@ -481,6 +517,7 @@ export const finalCompositeFragmentShader = /* glsl */ `
   }
 `
 
+/** 水中ターゲットへ流れと波紋の屈折・水面光・レンズの投影影を重ねる水面パス。 */
 export const waterFragmentShader = /* glsl */ `
   #define RIPPLE_COUNT 10
 
@@ -497,9 +534,11 @@ export const waterFragmentShader = /* glsl */ `
   uniform float uLensScale;
   uniform float uLensPress;
   uniform float uLensWobble;
+  // 各要素は (中心UV.x, 中心UV.y, 発生時刻, 強度)。強度0または有効時間外の要素は計算から除外する。
   uniform vec4 uRipples[RIPPLE_COUNT];
 
   void main() {
+    // 流れと水面光の模様を画面比率に依存させない、中央原点のアスペクト補正座標。
     vec2 p = (vUv - 0.5) * vec2(uAspect, 1.0);
     // 二つの流れを交差させ、湖底と金魚の両方を常にごく薄く屈折させる。
     vec2 currentA = vec2(
@@ -583,6 +622,7 @@ export const waterFragmentShader = /* glsl */ `
     vec4 floorSample = texture2D(uScene, floorUv);
     vec4 fishSample = texture2D(uScene, fishUv);
     // 単体0.18の湖底影が二枚重なっても除外し、魚本体と白粒子だけを拾う。
+    // 背景がA=0、魚本体・白粒子側が高いAを書いた水中ターゲットを、擬似的な深度IDとして読む。
     float submergedMask = smoothstep(
       0.34,
       0.72,
@@ -593,6 +633,7 @@ export const waterFragmentShader = /* glsl */ `
     vec2 redUv = clamp(vUv + selectedOffset * 1.14, vec2(0.002), vec2(0.998));
     vec2 blueUv = clamp(vUv + selectedOffset * 0.88, vec2(0.002), vec2(0.998));
     vec3 sceneColor;
+    // 選んだ深度の周囲でRGBの屈折率を僅かに変え、水面由来の色分散も同時に作る。
     sceneColor.r = texture2D(uScene, redUv).r;
     sceneColor.g = mix(floorSample.g, fishSample.g, submergedMask);
     sceneColor.b = texture2D(uScene, blueUv).b;
@@ -730,6 +771,7 @@ export const waterFragmentShader = /* glsl */ `
   }
 `
 
+/** 水面処理後の完成像を、移動・押下で変形する透明レンズ越しに再サンプリングするパス。 */
 export const lensFragmentShader = /* glsl */ `
   varying vec2 vUv;
 
@@ -745,6 +787,7 @@ export const lensFragmentShader = /* glsl */ `
   uniform float uClickAge;
   uniform float uFocus;
 
+  // アスペクト補正座標で求めた変位を、テクスチャ参照用のUV変位へ戻す。
   vec2 toUvSpace(vec2 aspectVector) {
     return vec2(aspectVector.x / uAspect, aspectVector.y);
   }
@@ -793,7 +836,9 @@ export const lensFragmentShader = /* glsl */ `
 
     float radial = clamp(distanceField, 0.0, 1.0);
     float radialSquared = radial * radial;
+    // 円の断面を球冠とみなし、中心ほど高く、外周で0になる高さを得る。
     float cap = sqrt(max(0.0, 1.0 - radialSquared));
+    // 出力点より中心寄りの画素を読むことで、レンズ内の像を拡大して見せる。
     float magnification = mix(0.70, 0.965, radialSquared);
 
     // モチモチ変形後の球冠から法線を求め、反射と屈折を同じ曲面へ結びつける。
@@ -843,6 +888,7 @@ export const lensFragmentShader = /* glsl */ `
     glassColor *= 1.025 + cap * 0.018;
     glassColor = mix(glassColor, vec3(0.93, 0.975, 0.97), cap * 0.025);
 
+    // Schlick近似のFresnelとBlinn-Phong型のハイライトを球冠法線から求める。
     float fresnel = 0.028
       + 0.972 * pow(1.0 - normalFacing, 5.0);
     float surfaceSpecular = pow(halfFacing, 86.0) * 0.92
@@ -851,6 +897,7 @@ export const lensFragmentShader = /* glsl */ `
     glassColor += vec3(0.12, 0.15, 0.14) * fresnel * 0.12;
 
     vec3 color = mix(baseColor, glassColor, lensMask);
+    // 距離場の等値線から細い縁を取り、光側と反対側で赤青を分けて厚みを示す。
     float rim = exp(-abs(distanceField - 1.0) * 54.0);
     float directionalRim = dot(radialDirection, normalize(vec2(-0.72, 0.69)));
     vec3 clearRim = vec3(0.90, 0.96, 0.92) * rim * (0.16 + uFocus * 0.12);

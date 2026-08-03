@@ -16,12 +16,16 @@ import {
 } from '../shaders/pond'
 
 // 金魚一匹ぶんの描画情報と、群泳に使う擬似生命パラメータ。
+// active な個体は通常遊泳から leaving（退場）または vanishing（獲得演出）へ分岐し、
+// どちらも完了後は同じスロットを次回の入場に再利用する。
 interface FishState {
+  // root が個体全体の座標系を持ち、平面の尾・ヒレと立体の胴体をまとめて動かす。
   root: THREE.Group
   mesh: THREE.Mesh<THREE.PlaneGeometry, THREE.ShaderMaterial>
   material: THREE.ShaderMaterial
   bodyMesh: THREE.Mesh<THREE.SphereGeometry, THREE.ShaderMaterial>
   bodyMaterial: THREE.ShaderMaterial
+  // position と heading は underwaterScene のワールド座標を基準にする。
   position: THREE.Vector2
   heading: number
   size: number
@@ -51,6 +55,7 @@ interface FishState {
 
 // クリック時の白い光粒を固定長プールで再利用し、長時間のメモリ増加を防ぐ。
 interface ParticleState {
+  // CPU側ではワールド座標で物理を進め、毎フレーム BufferAttribute へ転送する。
   position: THREE.Vector2
   velocity: THREE.Vector2
   life: number
@@ -60,6 +65,7 @@ interface ParticleState {
   active: boolean
 }
 
+// 得点・時刻などDOMへ反映する値だけをVueで更新し、高頻度な描画状態は onMounted 内で直接更新する。
 const canvasRef = ref<HTMLCanvasElement | null>(null)
 const pondRef = ref<HTMLElement | null>(null)
 const score = ref(0)
@@ -90,6 +96,7 @@ function pulseScore() {
 
 onMounted(async () => {
   // Canvas の実寸が確定してから Three.js の描画系を組み立てる。
+  // このスコープで生成する描画資源と入力購読は teardownExperience がまとめて所有・破棄する。
   await nextTick()
   const canvas = canvasRef.value
   const pond = pondRef.value
@@ -100,6 +107,7 @@ onMounted(async () => {
 
   const reducedMotionQuery = window.matchMedia('(prefers-reduced-motion: reduce)')
   const coarsePointerQuery = window.matchMedia('(pointer: coarse)')
+  // reduced-motionでも静止画にはせず、泳ぎ・背景流・粒子など継続アニメーションの速度と一部の揺れ幅を抑える。
   let motionAmount = reducedMotionQuery.matches ? 0.38 : 1
   let isDocumentHidden = document.hidden
   let isContextLost = false
@@ -115,6 +123,7 @@ onMounted(async () => {
   let nextFishSpawn = 3.2
   let randomSeed = 928371
   let particleSeed = 481927
+  // pointerdownからpointerup/cancelまでを一つの操作として追跡し、ドラッグをタップ扱いしない。
   let activePointerId: number | null = null
   let pointerDownPosition = new THREE.Vector2()
   let pointerTravel = 0
@@ -157,6 +166,9 @@ onMounted(async () => {
   renderer.toneMappingExposure = 1.02
   renderer.setClearColor(0x856138, 1)
 
+  // 描画パイプライン:
+  // underwaterScene → 水面の屈折 → レンズ合成 → 明部の縦横ブルーム → 画面への最終合成。
+  // 各段を別Sceneにすることで、前段のRenderTargetを次段の全画面シェーダーへ渡す。
   const underwaterScene = new THREE.Scene()
   const waterScene = new THREE.Scene()
   const bloomHorizontalScene = new THREE.Scene()
@@ -198,12 +210,14 @@ onMounted(async () => {
   const glassCompositeTarget = new THREE.WebGLRenderTarget(1, 1, renderTargetOptions)
   const bloomTargetA = new THREE.WebGLRenderTarget(1, 1, renderTargetOptions)
   const bloomTargetB = new THREE.WebGLRenderTarget(1, 1, renderTargetOptions)
+  // 中間テクスチャでは色変換を挟まず、最終パスだけでトーンマッピングとsRGB出力を行う。
   underwaterTarget.texture.colorSpace = THREE.NoColorSpace
   waterTarget.texture.colorSpace = THREE.NoColorSpace
   glassCompositeTarget.texture.colorSpace = THREE.NoColorSpace
   bloomTargetA.texture.colorSpace = THREE.NoColorSpace
   bloomTargetB.texture.colorSpace = THREE.NoColorSpace
 
+  // 各Vector4は「正規化中心x, y, 発生時刻, 強度」。固定長uniform配列を循環利用する。
   const rippleValues = Array.from(
     { length: 10 },
     () => new THREE.Vector4(0.5, 0.5, -100, 0)
@@ -264,6 +278,7 @@ onMounted(async () => {
   bloomHorizontalScene.add(new THREE.Mesh(passGeometry, bloomHorizontalMaterial))
   bloomVerticalScene.add(new THREE.Mesh(passGeometry, bloomVerticalMaterial))
 
+  // target を入力位置、position を描画位置として分け、速度付きのばね運動でレンズを追従させる。
   const lensTarget = new THREE.Vector2(0.5, 0.5)
   const lensPosition = new THREE.Vector2(0.5, 0.5)
   const lensVelocity = new THREE.Vector2()
@@ -309,6 +324,7 @@ onMounted(async () => {
   finalCompositeScene.add(new THREE.Mesh(passGeometry, finalCompositeMaterial))
 
   // 白い粒子は一つの Points にまとめ、クリックごとの draw call を増やさない。
+  // ParticleStateがシミュレーションの正本で、型付き配列はGPUへ送るフレームスナップショットになる。
   const particleCount = 168
   const particlePositions = new Float32Array(particleCount * 3)
   const particleAlphas = new Float32Array(particleCount)
@@ -355,6 +371,7 @@ onMounted(async () => {
   const fishGeometry = new THREE.PlaneGeometry(1, 1)
   // 胴体は全個体で同じ球を共有し、各Group内の非均一スケールで楕円体へ変形する。
   const fishBodyGeometry = new THREE.SphereGeometry(1, 24, 12)
+  // 個体も先に固定数だけ確保し、退場・獲得後の非activeスロットをスポーン時に再利用する。
   const fishes: FishState[] = []
   let fishViewportScale = 1
 
@@ -551,6 +568,7 @@ onMounted(async () => {
       fish.position.y = THREE.MathUtils.clamp(fish.position.y, -maxY, maxY)
       syncFishTransform(fish)
     }
+    // アスペクト変更前の座標で生まれた一時エフェクトは位置がずれるため、安全に初期化する。
     if (fishes.length > 0 && Math.abs(horizontalScale - 1) > 0.015) {
       for (const ripple of rippleValues) ripple.set(0.5, 0.5, -100, 0)
       rippleCursor = 0
@@ -559,6 +577,7 @@ onMounted(async () => {
       particleAlphaAttribute.needsUpdate = true
     }
 
+    // 狭い画面では、上限を超えたactiveかつ非leavingの個体へ退場フラグを付ける。
     const roamingFish = fishes.filter(fish => fish.active && !fish.leaving)
     for (let index = activeFishLimit(); index < roamingFish.length; index++) {
       const fish = roamingFish[index]!
@@ -573,6 +592,7 @@ onMounted(async () => {
 
   resize()
   for (let index = 0; index < 16; index++) fishes.push(createFish(index))
+  // 群泳計算中に先に更新した個体の影響を受けないよう、フレーム開始時の状態を退避する。
   const fishSnapshotX = new Float32Array(fishes.length)
   const fishSnapshotY = new Float32Array(fishes.length)
   const fishSnapshotHeading = new Float32Array(fishes.length)
@@ -745,6 +765,7 @@ onMounted(async () => {
       particleSizes[index] = particle.size * (0.72 + alpha * 0.42)
     }
 
+    // CPUで更新した固定長の粒子バッファを、次の underwaterScene 描画前にGPUへ反映する。
     particlePositionAttribute.needsUpdate = true
     particleAlphaAttribute.needsUpdate = true
     particleSizeAttribute.needsUpdate = true
@@ -803,6 +824,7 @@ onMounted(async () => {
     let neighborCount = 0
 
     if (!fish.leaving) {
+      // 近傍の位置・向きはフレーム開始時のスナップショットから読み、同フレーム内の移動更新による順序依存を抑える。
       for (let neighborIndex = 0; neighborIndex < fishes.length; neighborIndex++) {
         const neighbor = fishes[neighborIndex]!
         if (
@@ -865,6 +887,7 @@ onMounted(async () => {
     if (fish.leaving) {
       targetHeading = fish.exitHeading
     } else if (edgePressure > 0.78) {
+      // 境界直前から中央向きの力を徐々に混ぜ、壁で急反転する不自然さを避ける。
       const returnAngle = Math.atan2(-fish.position.y, -fish.position.x)
       const returnStrength = THREE.MathUtils.smoothstep(edgePressure, 0.78, 1.2)
       targetHeading += shortestAngle(targetHeading, returnAngle) * returnStrength
@@ -935,6 +958,7 @@ onMounted(async () => {
     }
   }
 
+  // DOMの左上原点座標を、シェーダーと同じ左下原点の0〜1 UVへ変換する。
   const pointerToUv = (clientX: number, clientY: number, target = new THREE.Vector2()) => {
     const bounds = canvas.getBoundingClientRect()
     target.set(
@@ -944,6 +968,7 @@ onMounted(async () => {
     return target
   }
 
+  // 魚の向きへ座標を戻して楕円判定し、重なった場合は正規化楕円距離が最小の一匹を選ぶ。
   const findFishAtUv = (uv: THREE.Vector2) => {
     const worldX = (uv.x - 0.5) * aspect
     const worldY = uv.y - 0.5
@@ -1026,6 +1051,7 @@ onMounted(async () => {
     pointerDownPosition.set(event.clientX, event.clientY)
     pointerTravel = 0
     pointerToUv(event.clientX, event.clientY, lensTarget)
+    // 押下時の候補を保持し、ばねで動き続けるレンズ位置が判定結果を変えないようにする。
     pendingFish = findFishAtUv(event.pointerType === 'mouse' ? lensPosition : lensTarget)
     const elapsed = (performance.now() - startTime) / 1000
     pressLens(elapsed)
@@ -1049,6 +1075,7 @@ onMounted(async () => {
     )
     releaseLens()
     const elapsed = (performance.now() - startTime) / 1000
+    // pointerupまでの最大移動量が閾値以内の場合だけ、魚の獲得または波紋を確定する。
     const tapThreshold = event.pointerType === 'touch' ? 13 : 8
     if (pointerTravel <= tapThreshold) {
       const hitPosition = event.pointerType === 'mouse' ? lensPosition : lensTarget
@@ -1086,6 +1113,7 @@ onMounted(async () => {
     event.preventDefault()
   }
 
+  // キーボードでは矢印でレンズ目標を移動し、Enter/Spaceをポインターのタップと同じ処理へ合流させる。
   const onKeyDown = (event: KeyboardEvent) => {
     const horizontalStep = 26 / width
     const verticalStep = 26 / height
@@ -1119,12 +1147,14 @@ onMounted(async () => {
     resetActiveInteraction()
   }
 
+  // 非表示中はシミュレーションを進めず、復帰時の大きなdtや押下状態の取り残しを防ぐ。
   const onVisibilityChange = () => {
     isDocumentHidden = document.hidden
     if (isDocumentHidden) resetActiveInteraction()
     lastFrame = performance.now()
   }
 
+  // WebGLコンテキスト喪失中は描画を止め、ブラウザーによる復元後に同じループを再開する。
   const onContextLost = (event: Event) => {
     event.preventDefault()
     isContextLost = true
@@ -1140,6 +1170,7 @@ onMounted(async () => {
     waterUniforms.uMotion.value = motionAmount
   }
 
+  // Canvas外でpointerupになった場合も完了できるよう、windowにも終了イベントを登録する。
   const resizeObserver = new ResizeObserver(resize)
   resizeObserver.observe(pond)
   canvas.addEventListener('pointermove', onPointerMove, { passive: true })
@@ -1162,6 +1193,7 @@ onMounted(async () => {
     animationFrame = requestAnimationFrame(animate)
     if (isDocumentHidden || isContextLost) return
 
+    // フレーム落ち後も物理が飛びすぎないよう、1ステップの経過時間を上限50msに丸める。
     const dt = Math.min(0.05, Math.max(0.001, (now - lastFrame) / 1000))
     lastFrame = now
     const elapsed = (now - startTime) / 1000
@@ -1206,6 +1238,7 @@ onMounted(async () => {
     }
     updateParticles(dt, elapsed)
 
+    // CPUシミュレーションの結果を各パスのuniformへ揃えてから、同じフレームを描画する。
     backgroundUniforms.uTime.value = elapsed * motionAmount
     waterUniforms.uTime.value = elapsed
     waterUniforms.uMotion.value = motionAmount
@@ -1222,6 +1255,7 @@ onMounted(async () => {
     lensUniforms.uFocus.value += (keyboardFocus - lensUniforms.uFocus.value)
       * (1 - Math.exp(-9 * dt))
 
+    // 前段の出力テクスチャを次段が読むため、初期化時に定義した順序を崩さない。
     renderer.setRenderTarget(underwaterTarget)
     renderer.render(underwaterScene, underwaterCamera)
     renderer.setRenderTarget(waterTarget)
@@ -1239,6 +1273,7 @@ onMounted(async () => {
   animationFrame = requestAnimationFrame(animate)
 
   teardownExperience = () => {
+    // 再描画と外部コールバックを先に止めてから、参照されなくなったGPU資源を解放する。
     cancelAnimationFrame(animationFrame)
     resizeObserver.disconnect()
     canvas.removeEventListener('pointermove', onPointerMove)
@@ -1292,6 +1327,7 @@ onBeforeUnmount(() => {
 
 <template>
   <main ref="pondRef" class="pond">
+    <!-- WebGL表示面をフォーカス可能にし、ポインターとキーボードの入力先を一つにまとめる。 -->
     <canvas
       ref="canvasRef"
       class="pond__canvas"
@@ -1300,6 +1336,7 @@ onBeforeUnmount(() => {
       aria-label="水面を泳ぐ金魚。ポインターでレンズを動かし、金魚を押すとポイントが増えます。矢印キーと Enter キーでも操作できます。"
     />
 
+    <!-- HUDはDOMで重ね、WebGLの解像度に左右されない文字品質と読み上げ情報を保つ。 -->
     <output
       class="glass-hud glass-hud--score"
       :class="{ 'glass-hud--pulse': scorePulse }"
@@ -1319,6 +1356,7 @@ onBeforeUnmount(() => {
       {{ timeText }}
     </time>
 
+    <!-- 見た目のアニメーションとは別に、得点更新を支援技術へ通知する。 -->
     <span class="sr-only" role="status" aria-live="polite">ポイント {{ score }}</span>
   </main>
 </template>
@@ -1328,6 +1366,7 @@ onBeforeUnmount(() => {
   box-sizing: border-box;
 }
 
+/* ルート要素をビューポート寸法に揃え、スクロールやブラウザー既定の余白を入力座標へ混ぜない。 */
 :global(html),
 :global(body),
 :global(#__nuxt) {
@@ -1417,6 +1456,7 @@ onBeforeUnmount(() => {
   transform: translateZ(0);
 }
 
+/* 同じ文字を疑似要素で重ね、輪郭の反射と上面のハイライトを別レイヤーとして作る。 */
 .glass-hud::before,
 .glass-hud::after {
   position: absolute;
@@ -1452,6 +1492,7 @@ onBeforeUnmount(() => {
   animation: score-mochi 560ms cubic-bezier(0.2, 0.82, 0.25, 1);
 }
 
+/* レイアウトや見た目には出さず、ライブリージョンだけを読み上げ可能に保つ。 */
 .sr-only {
   position: absolute;
   width: 1px;
@@ -1482,6 +1523,7 @@ onBeforeUnmount(() => {
 
 @media (pointer: fine) {
   .pond__canvas {
+    /* 精密ポインターではOSカーソルを隠し、シェーダーのレンズを操作位置として見せる。 */
     cursor: none;
   }
 }
