@@ -10,12 +10,8 @@ export default defineNuxtConfig({
   pwa: {
     // 更新版が公開されたときは、次回起動を待たず安全にキャッシュを入れ替える。
     registerType: 'autoUpdate',
-    includeAssets: [
-      'image.png',
-      'apple-touch-icon.png',
-      'pwa-192.png',
-      'pwa-512.png'
-    ],
+    // SSRのトップページもインストール時に取得し、完全オフラインの起動先にする。
+    additionalManifestEntries: [{ url: '/', revision: pwaShellRevision }],
     manifest: {
       // 起動先と制御範囲をサイト直下に揃え、どの画面から追加しても同じアプリとして扱う。
       id: '/',
@@ -53,11 +49,9 @@ export default defineNuxtConfig({
         }
       ]
     },
-    workbox: {
+    generateSW: {
       // Three.js本体と画像も事前保存し、インストール後は通信なしで遊べるようにする。
-      globPatterns: ['**/*.{js,css,html,ico,png,svg,webmanifest}'],
-      // SSRのトップページもインストール時に取得し、完全オフラインの起動先にする。
-      additionalManifestEntries: [{ url: '/', revision: pwaShellRevision }],
+      globPatterns: ['**/*.{js,css,html,ico,png,svg}'],
       // 未保存のURLへ直接移動した場合も、キャッシュ済みの作品シェルから起動する。
       navigateFallback: '/',
       // 古いWorkboxが作成した互換性のないprecacheを削除し、端末ストレージに残さない。
